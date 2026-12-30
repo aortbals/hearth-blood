@@ -324,7 +324,7 @@ int64_t hearth_https(const uint8_t *host, size_t host_len, uint16_t port, const 
     ERR_clear_error();
 
     int64_t rc = E_TLS, deadline = now_ms() + timeout_ms;
-    int fd = -1;
+    int fd = -1, connected = 0;
     SSL *ssl = NULL;
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) goto done;
@@ -341,6 +341,7 @@ int64_t hearth_https(const uint8_t *host, size_t host_len, uint16_t port, const 
     for (int n; (n = SSL_connect(ssl)) != 1;)
         if ((rc = ssl_wait(ssl, n, fd, deadline)) != OK) goto done;
     if (SSL_get_verify_result(ssl) != X509_V_OK) { rc = E_CERT; goto done; }
+    connected = 1;
 
     for (size_t at = 0; at < req_len;) {
         size_t left = req_len - at;
@@ -357,12 +358,17 @@ int64_t hearth_https(const uint8_t *host, size_t host_len, uint16_t port, const 
             at += (size_t)n;
             continue;
         }
-        /* Without a close_notify the body may be cut short: the HTTP layer checks its length. */
+        /* Many servers, Mitsubishi's among them, hang up without a close_notify. The body may then be
+         * cut short, so the HTTP layer checks its length. */
         int why = SSL_get_error(ssl, n);
-        if (why == SSL_ERROR_ZERO_RETURN || (why == SSL_ERROR_SYSCALL && at > 0)) { rc = (int64_t)at; goto done; }
+        int cut = why == SSL_ERROR_SYSCALL
+            || (why == SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING);
+        if (why == SSL_ERROR_ZERO_RETURN || (cut && at > 0)) { rc = (int64_t)at; goto done; }
         if ((rc = ssl_wait(ssl, n, fd, deadline)) != OK) goto done;
     }
 done:
+    /* Once connected, a failure is a lost connection, not a failed handshake. */
+    if (connected && rc == E_TLS) rc = E_IO;
     if (ssl) SSL_free(ssl);
     if (ctx) SSL_CTX_free(ctx);
     if (fd >= 0) close(fd);

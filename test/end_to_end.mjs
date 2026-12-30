@@ -59,7 +59,28 @@ const cloud = https.createServer({ key: readFileSync(join(dir, 'key.pem')), cert
   }
   answer({}, 404)
 })
-await new Promise((done) => cloud.listen(CLOUD, done))
+await new Promise((done) => cloud.listen(0, '127.0.0.1', done))
+// Mitsubishi's servers hang up without TLS's goodbye. This does the same to every other connection:
+// it passes everything on except alerts, which are records of type 21.
+let connections = 0
+const wire = net.createServer((phone) => {
+  const rude = connections++ % 2 === 0
+  const inner = net.connect(cloud.address().port, '127.0.0.1')
+  for (const side of [phone, inner]) side.on('error', () => { phone.destroy(); inner.destroy() })
+  phone.pipe(inner)
+  if (!rude) return inner.pipe(phone)
+  let held = Buffer.alloc(0)
+  inner.on('data', (part) => {
+    held = Buffer.concat([held, part])
+    while (held.length >= 5 && held.length >= 5 + held.readUInt16BE(3)) {
+      const size = 5 + held.readUInt16BE(3)
+      if (held[0] !== 21) phone.write(held.subarray(0, size))
+      held = held.subarray(size)
+    }
+  })
+  inner.on('end', () => phone.end())
+})
+await new Promise((done) => wire.listen(CLOUD, done))
 
 // ---- The bridge ----
 writeFileSync(join(dir, 'config.json'), JSON.stringify({

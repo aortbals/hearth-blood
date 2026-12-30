@@ -36,6 +36,7 @@ const PATHS = {
   gear: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4', book: 'M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3zM5 17a3 3 0 0 1 3-3h11',
   list: 'M4 6h2M4 12h2M4 18h2M10 6h10M10 12h10M10 18h10',
 }
+const qr = rows => s('svg', { class: 'qr', viewBox: `-4 -4 ${rows.length + 8} ${rows.length + 8}`, role: 'img', 'aria-label': 'QR code to scan with an iPhone' }, s('path', { d: rows.flatMap((row, y) => [...row].map((on, x) => on === '1' ? `M${x} ${y}h1v1h-1z` : '')).join('') }))
 const icon = name => s('svg', { class: 'i', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, s('path', { d: PATHS[name] }))
 const logo = () => s('svg', { class: 'logo', viewBox: '13 12 74 74', 'aria-hidden': 'true' }, s('path', { fill: '#8f2415', d: 'M14 84V50A36 36 0 0 1 86 50V84Z' }), s('path', { fill: '#e8552b', d: 'M26 84V50A24 24 0 0 1 74 50V84Z' }), s('path', { fill: '#ffb14e', d: 'M38 84V50A12 12 0 0 1 62 50V84Z' }))
 const ago = n => n < 60 ? n + ' s' : n < 3600 ? Math.floor(n / 60) + ' min' : n < 86400 ? Math.floor(n / 3600) + ' h' : Math.floor(n / 86400) + ' d'
@@ -204,7 +205,9 @@ async function options() {
   return [head('Settings'), h('div', { class: 'cols' },
     h('div', { class: 'stack' },
       settings.paired ? panel('Apple Home', { sub: 'Hearth is in your home', chip: 'Paired', tone: 'good' }, h('p', { class: 'soft' }, 'To give someone else access, share your home with them in the Home app.'), h('div', {}, unpair))
-        : panel('Apple Home', { sub: 'Add Hearth from an iPhone on this network', chip: 'Not paired', glow: 'heat', big: settings.code, unit: 'Setup code', cls: 'code' }, h('ol', { class: 'soft notes' }, h('li', {}, 'Open Home, then Add Accessory, then More options.'), h('li', {}, 'Choose ' + settings.name + ' and type this code.'), h('li', {}, 'Accept the warning that the accessory is uncertified.')), h('div', {}, h('button', { class: 'btn', onclick: () => copy(settings.code) }, 'Copy the code'))),
+        : panel('Apple Home', { sub: 'Add Hearth from an iPhone on this network', chip: 'Not paired', glow: 'heat' }, h('div', { class: 'scan' }, qr(settings.qr), h('div', { class: 'stack' },
+          h('ol', { class: 'soft notes' }, h('li', {}, 'Open the Home app and choose Add Accessory.'), h('li', {}, 'Point the camera at this code.'), h('li', {}, 'Accept the warning that the accessory is uncertified.')),
+          h('div', {}, h('span', { class: 'label' }, 'Setup code'), h('p', { class: 'fig code' }, settings.code), h('p', { class: 'soft small' }, "Can't scan it? Choose More options, then " + settings.name + ', and type this.')), h('div', {}, h('button', { class: 'btn', onclick: () => copy(settings.code) }, 'Copy the code'))))),
       panel('Bridge', { sub: 'Name and ports' }, general),
       panel('System', { sub: 'To run Hearth from a terminal, try hearth help', strip: [['Version', settings.version], ['Address', settings.address]] }, h('dl', { class: 'facts' }, [['Configuration', settings.config_file], ['Pairing', settings.state_file]].map(([k, v]) => h('div', {}, h('dt', { class: 'label' }, k), h('dd', {}, v)))), h('div', {}, again))),
     h('div', { class: 'stack' },

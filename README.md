@@ -35,7 +35,7 @@ Run `./hearth install` without `sudo`. Hearth starts now and whenever you log in
 
 ## Set it up
 
-Open the link from the installer, add a plugin, then pair with Apple Home using the code in Settings.
+Open the link from the installer, add a plugin, then scan the QR code in Settings with the Home app.
 
 The link works once and keeps that browser signed in, so there's no password. For another phone or computer, run `sudo hearth link`.
 
@@ -46,7 +46,7 @@ sudo hearth plugins add comfort
 sudo hearth pair
 ```
 
-The first command asks for the plugin's settings. The second gives you a code. In the Home app, tap **Add Accessory**, then **More options**, pick Hearth and enter the code. Apple will warn you that it's uncertified, which is normal for a homemade bridge.
+The first command asks for the plugin's settings. The second shows a QR code. In the Home app, tap **Add Accessory** and scan it. If you can't scan it, tap **More options**, pick Hearth and type the setup code instead. Apple will warn you that it's uncertified, which is normal for a homemade bridge.
 
 You can control things from the terminal too:
 
@@ -91,6 +91,7 @@ The easiest way to write one is with a coding agent. There's a prompt to copy in
 | `src/hub.blood` | HomeKit's requests and events |
 | `src/pairing.blood`, `srp.blood`, `session.blood`, `tlv.blood` | Pairing and encryption |
 | `src/server.blood`, `mdns.blood` | The event loop and Bonjour |
+| `src/qr.blood` | The QR code for pairing |
 | `src/dashboard.blood` | Every operation, for the dashboard and the command line |
 | `src/ui/` | The dashboard's page, and the docs |
 | `src/cli.blood`, `service.blood` | The command line, and installing as a service |

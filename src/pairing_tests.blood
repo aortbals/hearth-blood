@@ -152,3 +152,11 @@ test "removing the last administrator unpairs, and a guest cannot manage" {
     assert error_of(manage(mut who, "A", body)) == 0
     assert !who.paired()
 }
+
+test "the setup link says what the bridge is and carries its code" {
+    // The first 16 characters are what other HomeKit software makes for this code and a bridge.
+    let who = bridge()
+    assert std.text.starts_with(who.setup_link(), "X-HM://0023ISYWY")
+    assert who.setup_link().len() == 20
+    assert who.setup_link()[16..] == who.setup_id()
+}

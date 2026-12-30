@@ -7,7 +7,7 @@
 /// Plugin passwords and other secrets go in and never come out.
 namespace hearth.dashboard
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 const SECOND: u64 = 1_000_000_000
 const JSON: str = "application/json"
 const MAX_SESSIONS: u64 = 16
@@ -223,6 +223,14 @@ priv fn settings(h: hearth.hub.Hub) -> str needs { hearth.native.Sys } {
     w.field_str("address", "${a[0]}.${a[1]}.${a[2]}.${a[3]}")
     w.field_bool("paired", h.state.identity.paired())
     w.field_str("code", h.state.identity.code)
+    let link = h.state.identity.setup_link()
+    w.field_str("link", link)
+    w.key("qr")
+    w.begin_array()
+    if hearth.qr.encode(link) is .Some(dark) {
+        for row in hearth.qr.rows(dark) { w.str(row) }
+    }
+    w.end_array()
     w.field_u64("browsers", h.state.sessions.len())
     w.field_str("config_file", h.config_path)
     w.field_str("state_file", h.state_path)

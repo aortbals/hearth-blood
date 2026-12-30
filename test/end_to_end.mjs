@@ -263,6 +263,8 @@ assert.equal(commands.at(-1).commands.spHeat, 21)
 await until(() => events.some((e) => `${e.aid}.${e.iid}` === HEAT && e.value === 21), 'phones hear of it')
 assert.equal((await cli(['status'])).plugins[0].name, 'comfort')
 assert.equal((await cli(['pair'])).code, code)
+assert.match((await cli(['pair'])).link, /^X-HM:\/\/[0-9A-Z]{13}$/)
+assert.equal((await api('GET', 'settings')).json.qr.length, 21)
 for (const [args, why] of [[['set', 'Office', 'heat-to=99'], /did not accept/], [['set', 'Nowhere', 'mode=off'], /no device/], [['plugins', 'add', 'nope'], /no plugin/], [['unpair'], /--yes/], [['settings', 'set', 'port=80'], /1024/], [['settings', 'set', 'web_port=' + CLOUD], /in use/]]) {
   const r = await run(args)
   assert.equal(r.status, 1)

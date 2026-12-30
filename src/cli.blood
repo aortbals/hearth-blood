@@ -25,7 +25,7 @@ Configuring
   hearth settings set [name=..] [port=..] [web_port=..]
   hearth link                         sign a browser in to the dashboard
   hearth sign-out-all                 sign every browser out
-  hearth pair                         show the HomeKit setup code
+  hearth pair                         show the QR code and setup code for Apple Home
   hearth unpair --yes                 forget every phone
   hearth restart
 
@@ -516,11 +516,13 @@ pub fn main(line: Line, path: str)
     if first == "pair" {
         let v = ask(c, "GET", "/api/settings", "")?
         if line.json {
-            say("{\"code\":${std.json.encode(str_of(v, "code"))},\"name\":${std.json.encode(str_of(v, "name"))},\"paired\":${bool_of(v, "paired")}}")
+            say("{\"code\":${std.json.encode(str_of(v, "code"))},\"link\":${std.json.encode(str_of(v, "link"))},\"name\":${std.json.encode(str_of(v, "name"))},\"paired\":${bool_of(v, "paired")}}")
         } else if bool_of(v, "paired") {
             say("Hearth is already paired. To let someone else in, share your home with them in the Home app.\nTo start over: `hearth unpair --yes`.")
         } else {
-            say("In the Home app on an iPhone on this network: Add Accessory, More options, ${str_of(v, "name")}.\nSetup code: ${str_of(v, "code")}")
+            let rows: Vec<str> = []
+            for row in list_of(v, "qr") { if row is .Str(text) { rows.push(text.clone()) } }
+            say("On an iPhone on this network, open the Home app, choose Add Accessory and scan this:\n\n${hearth.qr.terminal(rows)}\nCan't scan it? Choose More options, then ${str_of(v, "name")}, and type ${str_of(v, "code")}.")
         }
         return
     }

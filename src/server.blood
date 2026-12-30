@@ -138,7 +138,7 @@ priv fn accept_all(mut poll: std.sys.Poller, mut h: hearth.hub.Hub, listener: i3
 priv fn announcement(h: hearth.hub.Hub, s: Settings, address: Vec<u8>) -> hearth.mdns.Announcement {
     hearth.mdns.Announcement {
         name: s.name.clone(), id: h.state.identity.id.clone(), number: h.state.number
-        paired: h.state.identity.paired(), port: s.port, address: address.clone()
+        paired: h.state.identity.paired(), setup: h.state.identity.setup_hash(), port: s.port, address: address.clone()
     }
 }
 

@@ -1,0 +1,196 @@
+/// The QR code an iPhone scans to pair. A HomeKit setup link is always 20 characters, which is
+/// exactly what the smallest QR code (version 1, 21 squares a side) holds with medium error
+/// correction, so that is the only size made here.
+namespace hearth.qr
+
+pub const SIZE: u64 = 21
+/// The centres of the three targets.
+const CORNERS: [(u64, u64); 3] = [(3, 3), (17, 3), (3, 17)]
+const DATA: u64 = 16
+const CHECK: u64 = 10
+const LETTERS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+/// Says "medium correction, mask 0", with its own error correction already worked out.
+const FORMAT: u64 = 0x5412
+
+priv fn letter(c: u8) -> Option<u64> {
+    for i in 0..LETTERS.len() {
+        if LETTERS.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+priv fn push_bits(mut bits: Vec<bool>, value: u64, count: u64) {
+    for i in 0..count { bits.push((value >> (count - 1 - i)) & 1 == 1) }
+}
+
+/// Multiplies in the field QR codes use for error correction.
+priv fn times(a: u64, b: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        out = out << 1
+        if out >= 256 { out = out ^ 0x11d }
+        if (b >> (7 - i)) & 1 == 1 { out = out ^ a }
+    }
+    out
+}
+
+/// The error correction bytes that follow `data`.
+priv fn check(data: Vec<u64>) -> Vec<u64> {
+    // The product of (x - 2^i), highest power first and its leading 1 left out.
+    let by: Vec<u64> = Vec.filled(CHECK, 0)
+    by[CHECK - 1] = 1
+    let root: u64 = 1
+    for _ in 0..CHECK {
+        for j in 0..CHECK {
+            by[j] = times(by[j], root)
+            if j + 1 < CHECK { by[j] = by[j] ^ by[j + 1] }
+        }
+        root = times(root, 2)
+    }
+    let rest: Vec<u64> = Vec.filled(CHECK, 0)
+    for d in data {
+        let lead = d ^ rest[0]
+        for j in 0..CHECK {
+            let next = if j + 1 < CHECK { rest[j + 1] } else { 0 }
+            rest[j] = next ^ times(by[j], lead)
+        }
+    }
+    rest
+}
+
+/// Whether this square is part of the fixed pattern rather than the message.
+priv fn fixed(x: u64, y: u64) -> bool {
+    x == 6 || y == 6 || (x < 9 && y < 9) || (x < 9 && y > 12) || (x > 12 && y < 9)
+}
+
+/// One of the three corner targets, centred on `cx`, `cy`.
+priv fn target(x: u64, y: u64, cx: u64, cy: u64) -> Option<bool> {
+    let dx = if x > cx { x - cx } else { cx - x }
+    let dy = if y > cy { y - cy } else { cy - y }
+    let far = std.num.max(dx, dy)
+    if far > 3 { .None } else { .Some(far != 2) }
+}
+
+/// The squares row by row, `true` for dark. `None` unless `text` is 20 characters a QR code can
+/// hold compactly: digits, capitals and a few signs.
+pub fn encode(text: str) -> Option<Vec<bool>> {
+    if text.len() != 20 { return .None }
+    let bits: Vec<bool> = []
+    push_bits(mut bits, 2, 4)
+    push_bits(mut bits, 20, 9)
+    for i in 0..10 {
+        let .Some(a) = letter(text.byte(i * 2)) else { return .None }
+        let .Some(b) = letter(text.byte(i * 2 + 1)) else { return .None }
+        push_bits(mut bits, a * 45 + b, 11)
+    }
+    push_bits(mut bits, 0, 5)
+    let data: Vec<u64> = []
+    for i in 0..DATA {
+        let byte: u64 = 0
+        for j in 0..8 { byte = byte * 2 + (if bits[i * 8 + j] { 1 } else { 0 }) }
+        data.push(byte)
+    }
+    for c in check(data) { push_bits(mut bits, c, 8) }
+
+    let dark: Vec<bool> = Vec.filled(SIZE * SIZE, false)
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            if x == 6 || y == 6 { dark[y * SIZE + x] = (x + y) % 2 == 0 }
+            for (cx, cy) in CORNERS {
+                if target(x, y, cx, cy) is .Some(on) { dark[y * SIZE + x] = on }
+            }
+        }
+    }
+    // The format, twice, around the targets.
+    for i in 0..15 {
+        let on = (FORMAT >> i) & 1 == 1
+        let (x, y): (u64, u64) = if i < 6 { (8, i) } else if i == 6 { (8, 7) } else if i == 7 { (8, 8) } else if i == 8 { (7, 8) } else { (14 - i, 8) }
+        dark[y * SIZE + x] = on
+        let (x, y): (u64, u64) = if i < 8 { (20 - i, 8) } else { (8, 6 + i) }
+        dark[y * SIZE + x] = on
+    }
+    dark[13 * SIZE + 8] = true
+
+    // The message runs in columns two wide, up then down, starting at the bottom right.
+    let at: u64 = 0
+    let up = true
+    for right in [20u64, 18, 16, 14, 12, 10, 8, 5, 3, 1] {
+        for i in 0..SIZE {
+            let y: u64 = if up { SIZE - 1 - i } else { i }
+            for x in [right, right - 1] {
+                if fixed(x, y) { continue }
+                dark[y * SIZE + x] = bits[at] != ((x + y) % 2 == 0)
+                at += 1
+            }
+        }
+        up = !up
+    }
+    .Some(dark)
+}
+
+/// Rows of `1` and `0`, for the dashboard to draw.
+pub fn rows(dark: Vec<bool>) -> Vec<str> {
+    let out: Vec<str> = []
+    for y in 0..SIZE {
+        let row = ""
+        for x in 0..SIZE { row.push(if dark[y * SIZE + x] { "1" } else { "0" }) }
+        out.push(move row)
+    }
+    out
+}
+
+/// The code for a terminal, two rows to a line. It sets its own colours, because a phone needs
+/// dark squares on a light ground whatever the terminal looks like.
+pub fn terminal(rows: Vec<str>) -> str {
+    let out = ""
+    let edge: u64 = 4
+    let n = rows.len()
+    for line in 0..(n + edge * 2 + 1) / 2 {
+        out.push("\x1b[97;40m")
+        for x in 0..n + edge * 2 {
+            let a = light(rows, x, line * 2, edge)
+            let b = light(rows, x, line * 2 + 1, edge)
+            out.push(if a && b { "█" } else if a { "▀" } else if b { "▄" } else { " " })
+        }
+        out.push("\x1b[0m\n")
+    }
+    out
+}
+
+priv fn light(rows: Vec<str>, x: u64, y: u64, edge: u64) -> bool {
+    if x < edge || y < edge || x >= rows.len() + edge || y >= rows.len() + edge { return true }
+    rows[y - edge].byte(x - edge) != '1'
+}
+
+// These squares were read back correctly by the QR reader in macOS.
+test "makes a code that a phone can read" {
+    let want: Vec<str> = [
+        "111111100101101111111"
+        "100000101001001000001"
+        "101110100101101011101"
+        "101110100111101011101"
+        "101110101010101011101"
+        "100000100011001000001"
+        "111111101010101111111"
+        "000000000111000000000"
+        "101010100001000010010"
+        "010001011101000000011"
+        "110111101000011010011"
+        "011111001101100111001"
+        "111000110110011010010"
+        "000000001001010100000"
+        "111111100100000011011"
+        "100000100010111100111"
+        "101110101101110001000"
+        "101110100101010011110"
+        "101110101110101111101"
+        "100000100101111100111"
+        "111111101100100101001"
+    ]
+    assert encode("X-HM://0023ZQQ792UU0") is .Some(dark) && rows(dark) == want
+}
+
+test "refuses what does not fit" {
+    assert encode("too short") is .None
+    assert encode("x-hm://0023isywy1qj8") is .None
+}

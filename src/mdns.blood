@@ -21,6 +21,8 @@ pub struct Announcement {
     /// The configuration number, raised whenever the set of accessories changes shape.
     pub number: u64
     pub paired: bool
+    /// Lets a phone that scanned the QR code recognise this bridge.
+    pub setup: str
     pub port: u16
     pub address: Vec<u8>
 }
@@ -85,7 +87,7 @@ pub fn Announcement.packet(a: Announcement, goodbye: bool) -> Vec<u8> {
     let txt = std.bytes.Bytes.new()
     // sf=1 invites pairing; ci=2 is a bridge.
     let state = if a.paired { "0" } else { "1" }
-    for pair in ["c#=${a.number}", "ff=0", "id=${a.id}", "md=${a.name}", "pv=1.1", "s#=1", "sf=$state", "ci=2"] {
+    for pair in ["c#=${a.number}", "ff=0", "id=${a.id}", "md=${a.name}", "pv=1.1", "s#=1", "sf=$state", "ci=2", "sh=${a.setup}"] {
         txt.push_byte(pair.len().to_u8())
         txt.push_str(pair)
     }
@@ -150,7 +152,7 @@ priv fn read_name(packet: [u8], start: u64) -> Option<Name> {
 }
 
 priv fn sample() -> Announcement {
-    Announcement { name: "Hearth 1234", id: "AA:BB:CC:DD:12:34", number: 3, paired: false, port: 51827, address: [192, 0, 2, 1] }
+    Announcement { name: "Hearth 1234", id: "AA:BB:CC:DD:12:34", number: 3, paired: false, setup: "qPDkNw==", port: 51827, address: [192, 0, 2, 1] }
 }
 
 priv fn question(name: str, kind: u16) -> Vec<u8> {

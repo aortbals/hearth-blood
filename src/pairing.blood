@@ -32,6 +32,40 @@ pub struct Identity {
 
 pub fn Identity.paired(i: Identity) -> bool { i.controllers.len() > 0 }
 
+/// Four characters that tell this bridge from others when a phone scans its code. Always the same
+/// for the same bridge, so they need no storing.
+pub fn Identity.setup_id(i: Identity) -> str {
+    let hash = std.crypto.sha512("hearth setup ${i.id}")
+    let out = ""
+    for k in 0..4 { out.push(BASE36[(hash[k] % 36).to_u64()..(hash[k] % 36).to_u64() + 1]) }
+    out
+}
+
+/// What Bonjour announces so the phone can match a scanned code to this bridge.
+pub fn Identity.setup_hash(i: Identity) -> str {
+    let hash = std.crypto.sha512("${i.setup_id()}${i.id}")
+    std.enc.base64_str(hash[0..4], .Standard)
+}
+
+const BASE36: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// The link in the QR code: that this is a bridge, found over the network, and its setup code.
+pub fn Identity.setup_link(i: Identity) -> str {
+    let n: u64 = 0
+    for k in 0..i.code.len() {
+        let c = i.code.byte(k)
+        if c != '-' { n = n * 10 + (c - '0').to_u64() }
+    }
+    // Bit 28 is "over IP"; the category, 2 for a bridge, starts at bit 31.
+    n += (1 << 28) + (2 << 31)
+    let digits = ""
+    for _ in 0..9 {
+        digits = "${BASE36[n % 36..n % 36 + 1]}$digits"
+        n = n / 36
+    }
+    "X-HM://$digits${i.setup_id()}"
+}
+
 pub fn Identity.find(i: Identity, id: str) -> Option<Controller> {
     for c in i.controllers {
         if c.id == id { return .Some(c.clone()) }

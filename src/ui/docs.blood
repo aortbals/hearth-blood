@@ -4,7 +4,7 @@ pub const DOCS: str = r##"<div id="d-start">
 <h2>Getting started</h2>
 <ol>
 <li><b>Add a plugin.</b> On <a href='#/plugins'>Plugins</a>, choose one and enter what it asks for. Your devices appear on Home within a minute.</li>
-<li><b>Pair with Apple Home.</b> Copy the setup code from <a href='#/settings'>Settings</a>. On an iPhone on the same network, open Home, choose Add Accessory, then More options, and pick this bridge.</li>
+<li><b>Pair with Apple Home.</b> On an iPhone on the same network, open the Home app, choose Add Accessory and scan the QR code in <a href='#/settings'>Settings</a>. If you can't scan it, choose More options, pick this bridge and type the setup code.</li>
 <li><b>Accept the warning.</b> Apple shows it for any bridge it hasn't certified.</li>
 </ol>
 <p>Now you can use the Home app and Siri. This dashboard is for setup and for checking that everything works.</p>

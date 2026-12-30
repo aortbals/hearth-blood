@@ -327,7 +327,7 @@ pub fn serve(mut h: hearth.hub.Hub, s: Settings, mut poll: std.sys.Poller, signa
                         if r.problem.len() == 0 { h.health[r.plugin].answered = woke }
                     }
                     // A report older than the latest command would undo what was just asked for.
-                    if r.number == sent[r.plugin] || r.accessories is .None { h.report(r.plugin, r.accessories, r.offline) }
+                    if r.number == sent[r.plugin] || r.accessories is .None { h.report(r.plugin, r.accessories, r.offline, woke) }
                 },
                 .Err(_) => break,
             }

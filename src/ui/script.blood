@@ -121,7 +121,7 @@ function device(a) {
   const lit = f => (f.id === '12' && glow === 'heat') || (f.id === 'D' && glow === 'cool')
   return h('section', { class: `tile ${glow} ${a.reachable ? '' : 'away'}`, 'aria-label': a.name, title: a.name + ', ' + a.model },
     h('div', { class: 'row' }, h('h3', {}, a.name), !a.reachable ? h('span', { class: 'chip bad' }, 'No response') : corner && corner !== big && h('span', { class: 'chip' }, corner.text)),
-    big && h('p', { class: 'fig' }, big.text), rest.length > 0 && h('p', { class: 'more' }, rest.map(f => h('span', { class: lit(f) ? 'lit' : '' }, f.label + ' ', h('b', {}, f.text)))))
+    a.reachable && big && h('p', { class: 'fig' }, big.text), a.reachable && rest.length > 0 && h('p', { class: 'more' }, rest.map(f => h('span', { class: lit(f) ? 'lit' : '' }, f.label + ' ', h('b', {}, f.text)))))
 }
 const state = p => p.problem ? ['Problem', 'bad'] : p.age === null ? ['Starting', ''] : ['Working', 'good']
 const checked = p => p.age === null ? '' : p.checking ? 'Checking' : 'Checked ' + (p.age < 5 ? 'just now' : ago(p.age) + ' ago')

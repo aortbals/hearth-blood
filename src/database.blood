@@ -114,6 +114,14 @@ pub fn Database.update(mut d: Database, plugin: u64, move accessories: Vec<heart
     changed
 }
 
+/// Whether an accessory could be reached when it was last reported, or `None` if it never was.
+pub fn Database.seen(d: Database, plugin: u64, id: str) -> Option<bool> {
+    for e in d.entries {
+        if e.plugin == plugin && e.accessory.id == id { return .Some(e.accessory.reachable) }
+    }
+    .None
+}
+
 priv fn Database.was_reachable(d: Database, aid: u64) -> bool {
     d.entries.any { e => e.aid == aid && e.accessory.reachable }
 }

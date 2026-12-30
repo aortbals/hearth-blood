@@ -34,7 +34,7 @@ pub const DOCS: str = r##"<div id="d-start">
 <h3>When something breaks</h3>
 <ul>
 <li>Devices are read when you open the Home app or this dashboard, and just after a change. Otherwise Hearth leaves them alone.</li>
-<li>If a read fails, Hearth keeps trying for about 5 minutes, then waits until you look again. After three failures in a row the devices show "No Response".</li>
+<li>If a read fails, Hearth keeps trying for about 5 minutes, then waits until you look again. It does the same when a device is out of reach. After three failures in a row the devices show "No Response".</li>
 <li>Apple Home ties rooms and automations to a number for each accessory. Hearth never changes those numbers.</li>
 <li>After a restart, Hearth stays hidden from Apple Home until its known devices have answered, or Home would forget their rooms. A plugin that cannot start therefore keeps the others out of Home until you fix or remove it.</li>
 </ul>

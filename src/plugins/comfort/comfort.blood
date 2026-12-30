@@ -238,8 +238,12 @@ priv fn poll(mut s: State, settings: Settings) needs { hearth.http.Http, std.sys
                 u.abilities = if profile.at_view(0) is .Some(first) { abilities(first) } else { abilities(profile) }
             }
             observe(mut u, adapter)
-            // Zones leave out the fan and vane.
-            if u.connected { observe(mut u, call(mut s, settings, "GET", "/devices/$serial", "")?) }
+            // The unit's own record has the fan and vane too, and the last word on whether it is connected:
+            // the zone can say it is not while it works. One that is really gone may have no record.
+            let own: Option<std.json.Value> = try { .Some(call(mut s, settings, "GET", "/devices/$serial", "")?) } catch {
+                hearth.plugin.Unavailable { why } => if u.connected { fail unavailable(why) } else { .None },
+            }
+            if own is .Some(record) { observe(mut u, record) }
             units.push(move u)
         }
     }

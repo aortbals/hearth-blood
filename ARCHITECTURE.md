@@ -58,7 +58,7 @@ Nothing is read on a timer. The host calls `refresh`:
 
 Whoever asked gets the last known values at once, and any news a moment later. However many ask, a plugin is asked to look at most every 30 seconds.
 
-If a read fails, the host tries again after 10 seconds, then 20, 40 and so on. After three failures the accessories show "No Response". After six, about five minutes, it stops until someone looks again. A plugin that has not answered since Hearth started keeps trying, at least every 5 minutes. Changes are always passed on, even to a device last seen out of reach, so a scheduled automation still gets its chance.
+If a read fails, the host tries again after 10 seconds, then 20, 40 and so on. After three failures the accessories show "No Response". After six, about five minutes, it stops until someone looks again. A plugin that has not answered since Hearth started keeps trying, at least every 5 minutes. A device that is out of reach is looked for on the same schedule, five times, so a short dropout doesn't stay on screen. Changes are always passed on, even to a device last seen out of reach, so a scheduled automation still gets its chance.
 
 Only values that changed are sent to phones, and only to those that asked for them.
 

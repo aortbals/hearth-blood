@@ -233,6 +233,8 @@ priv fn describe(service: std.json.Value, facts: Vec<std.json.Value>) -> str {
 
 /// A device in words, a line for each service. What HomeKit has no place for ends the last one.
 priv fn lines(device: std.json.Value) -> Vec<str> {
+    // What it was doing before says nothing about now.
+    if !bool_of(device, "reachable") { return [] }
     let facts = list_of(device, "facts")
     let out: Vec<str> = []
     for s in list_of(device, "services") { out.push(describe(s, facts)) }

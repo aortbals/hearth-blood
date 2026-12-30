@@ -43,9 +43,11 @@ priv struct Schedule {
     failures: u64
     /// Whether its accessories are known.
     answered: bool
+    /// Looks in a row that found an accessory out of reach.
+    missing: u64
 }
 
-priv fn Schedule.new() -> Schedule { Schedule { due: .Some(0), settling: false, failures: 0, answered: false } }
+priv fn Schedule.new() -> Schedule { Schedule { due: .Some(0), settling: false, failures: 0, answered: false, missing: 0 } }
 
 /// How long to wait for a command before reading.
 priv fn Schedule.nap(s: Schedule, now: u64) -> u64 { if s.due is .Some(at) { if at > now { at - now } else { 0 } } else { A_DAY } }
@@ -69,6 +71,13 @@ priv fn Schedule.looked(mut s: Schedule, worked: bool, now: u64) {
     s.failures += 1
     // Nothing works until the first answer, so that is worth waiting for.
     s.due = if !s.answered || s.failures < GIVE_UP { .Some(now + backoff(s.failures) * 1_000_000) } else { .None }
+}
+
+/// A look found everything within reach, or not. One that is gone is often soon back, so look again a
+/// few times, as after a failure.
+priv fn Schedule.found(mut s: Schedule, all: bool, now: u64) {
+    s.missing = if all { 0 } else { s.missing + 1 }
+    if s.missing > 0 && s.missing < GIVE_UP { s.due = .Some(now + backoff(s.missing) * 1_000_000) }
 }
 
 /// Runs until `commands` closes.
@@ -136,6 +145,7 @@ pub fn run(plugin: u64, name: str, commands: std.sync.Channel<Command>, reports:
             } else if before > 0 {
                 std.sys.Stdio.eprintln("$name: working again")
             }
+            schedule.found(accessories.all { a => a.reachable }, std.sys.Clock.now())
             last = .Some(accessories.clone())
             let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()) })
             waker.wake()
@@ -216,4 +226,19 @@ test "it keeps trying for a first answer, and otherwise gives up until asked" {
     assert fresh.nap(0) == RETRY_MS * 1_000_000
     for _ in 1..GIVE_UP { fresh.looked(false, 0) }
     assert fresh.due is .None
+}
+
+test "a device out of reach is looked for a few more times, then left until someone asks" {
+    let s = Schedule.new()
+    for n in 1..GIVE_UP {
+        s.looked(true, 0)
+        s.found(false, 0)
+        assert s.nap(0) == backoff(n) * 1_000_000
+    }
+    s.looked(true, 0)
+    s.found(false, 0)
+    assert s.due is .None
+    s.looked(true, 0)
+    s.found(true, 0)
+    assert s.due is .None && s.missing == 0
 }

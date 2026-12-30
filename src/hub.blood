@@ -506,12 +506,17 @@ pub fn Hub.notify(mut h: Hub, ids: Vec<hearth.database.Id>, except: u64) needs {
 
 /// Takes a plugin's report: new values go to subscribers, and a new shape raises the number that
 /// tells controllers to read everything again.
-pub fn Hub.report(mut h: Hub, plugin: u64, accessories: Option<Vec<hearth.plugin.Accessory>>, offline: bool)
+pub fn Hub.report(mut h: Hub, plugin: u64, accessories: Option<Vec<hearth.plugin.Accessory>>, offline: bool, now: u64)
     needs { hearth.native.Sys, std.os.Libc, std.sys.Stdio }
 {
     let .Some(all) = accessories else {
         if offline { h.database.offline(plugin) }
         return
+    }
+    for a in all {
+        if h.database.seen(plugin, a.id) is .Some(before) && before != a.reachable {
+            h.note(if a.reachable { "${a.name} is responding again" } else { "${a.name} is not responding" }, !a.reachable, now)
+        }
     }
     let changed = h.database.update(plugin, all.clone())
     if offline { h.database.offline(plugin) }

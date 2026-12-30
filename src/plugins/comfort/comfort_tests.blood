@@ -1,7 +1,7 @@
 namespace hearth.plugins.comfort
 
 /// A cloud with one unit. It answers from `mode` and keeps every call it gets.
-priv struct Cloud { mode: str, fan: str = "auto", vane: str = "auto", refuse_login: bool, expired: bool, calls: Vec<str> }
+priv struct Cloud { mode: str, fan: str = "auto", vane: str = "auto", listed: bool = true, connected: bool = true, record: bool = true, refuse_login: bool, expired: bool, calls: Vec<str> }
 
 priv layer FakeCloud(move cloud: std.sync.Shared<std.sync.Mutex<Cloud>>): hearth.http.Http {
     fn send(r: hearth.http.Request) -> hearth.http.Response fails { hearth.http.HttpError } {
@@ -27,11 +27,12 @@ priv fn answer(mut c: Cloud, path: str) -> hearth.http.Response {
     } else if path == "/sites" {
         body = "[{\"id\":\"s1\",\"name\":\"Home\"}]"
     } else if path == "/sites/s1/zones" {
-        body = "[{\"id\":\"z1\",\"name\":\"Office\",\"adapter\":{\"deviceSerial\":\"SER1\",\"roomTemp\":21.5,\"spHeat\":20,\"spCool\":24.3,\"humidity\":null,\"power\":${if c.mode == "off" { "0" } else { "1" }},\"operationMode\":\"${c.mode}\",\"previousOperationMode\":\"cool\",\"connected\":true}}]"
+        body = "[{\"id\":\"z1\",\"name\":\"Office\",\"adapter\":{\"deviceSerial\":\"SER1\",\"roomTemp\":21.5,\"spHeat\":20,\"spCool\":24.3,\"humidity\":null,\"power\":${if c.mode == "off" { "0" } else { "1" }},\"operationMode\":\"${c.mode}\",\"previousOperationMode\":\"cool\",\"connected\":${c.listed}}}]"
     } else if path == "/devices/SER1/profile" {
         body = "[{\"hasModeHeat\":true,\"hasVaneSwing\":true,\"numberOfFanSpeeds\":5,\"minimumSetPoints\":{\"cool\":16,\"heat\":10,\"auto\":16},\"maximumSetPoints\":{\"cool\":31,\"heat\":31,\"auto\":31}}]"
     } else if path == "/devices/SER1" {
-        body = "{\"deviceSerial\":\"SER1\",\"fanSpeed\":\"${c.fan}\",\"airDirection\":\"${c.vane}\",\"modelNumber\":\"MSZ-FX12NL\",\"displayConfig\":{\"standby\":false}}"
+        body = "{\"deviceSerial\":\"SER1\",\"fanSpeed\":\"${c.fan}\",\"airDirection\":\"${c.vane}\",\"modelNumber\":\"MSZ-FX12NL\",\"connected\":${c.connected},\"displayConfig\":{\"standby\":false}}"
+        if !c.record { status = 404 }
     } else if path == "/devices/send-command" {
         body = "{\"devices\":[\"SER1\"]}"
     } else {
@@ -272,6 +273,25 @@ test "a fixed vane stays put unless swing is turned on" {
             let _ = applied(one.writes)
         }
         assert commands(last_call(c)) == one.sends
+        std.sync.Shared.release_mutex(move c)
+    }
+}
+
+test "a unit's own record decides whether it is connected" {
+    // What the list says, what the record says, whether there is one, and what is true.
+    let cases: Vec<(bool, bool, bool, bool)> = [(true, true, true, true), (false, true, true, true), (true, false, true, false), (false, false, true, false), (false, true, false, false)]
+    for one in cases {
+        let c = cloud("heat")
+        std.sync.Shared.with_mutex(c) { mut x =>
+            x.listed = one.0
+            x.connected = one.1
+            x.record = one.2
+        }
+        provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+            let all = refreshed()
+            assert all.len() == 1 && all[0].reachable == one.3
+            if one.3 { assert fact(all, "SER1", "Fan") == "Auto" }
+        }
         std.sync.Shared.release_mutex(move c)
     }
 }

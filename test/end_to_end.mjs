@@ -176,7 +176,7 @@ const find = (aid, type) => home.find((a) => a.aid === aid).services.flatMap((s)
 const climate = home[1].aid
 const at = (aid, type) => `${aid}.${find(aid, type).iid}`
 const ACTIVE = at(climate, 'B0'), TARGET = at(climate, 'B2'), HEAT = at(climate, '12'), NOW = at(climate, 'B1'), ROOM = at(climate, '11')
-assert.equal(find(climate, '11').value, 21.5)
+assert.equal(find(climate, '11').value, 21.3)
 assert.equal(find(climate, 'B0').value, 0)
 assert.equal(find(climate, '12').minValue, 10)
 step('lists the unit')

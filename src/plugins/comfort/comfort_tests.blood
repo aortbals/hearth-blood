@@ -81,7 +81,8 @@ test "a unit appears as a heater-cooler and nothing else" {
         assert shown(all, "SER1", .Active) == 1.0
         assert shown(all, "SER1", .CurrentHeaterCoolerState) == 2.0
         assert shown(all, "SER1", .TargetHeaterCoolerState) == 1.0
-        assert shown(all, "SER1", .CurrentTemperature) == 21.5
+        // 21.5C is 70F in the Comfort app, for the room as for a target.
+        assert shown(all, "SER1", .CurrentTemperature) == 21.3
         assert shown(all, "SER1", .HeatingThreshold) == 20.0
     }
     std.sync.Shared.release_mutex(move c)

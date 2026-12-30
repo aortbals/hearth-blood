@@ -18,6 +18,25 @@ const REFUSED_GAP: u64 = 1800 * SECOND
 /// How often to look for new units and re-read what each can do.
 const SURVEY_GAP: u64 = 3600 * SECOND
 
+pub fn about() -> hearth.plugin.About {
+    hearth.plugin.About {
+        name: "comfort"
+        title: "Mitsubishi Comfort"
+        summary: "Mini splits controlled by the Mitsubishi Comfort app."
+        fields: [
+            hearth.plugin.Field { key: "username", label: "Email", help: "The one you use in the Comfort app." },
+            hearth.plugin.Field { key: "password", label: "Password", help: "Double-check it. A few wrong tries can lock you out for half an hour.", secret: true },
+        ]
+        notes: [
+            "Each unit shows up as two accessories: the unit itself, and a fan for its speed. Turn the fan off to let the unit pick its own speed.",
+            "Changes from the remote or the Comfort app show up when you next open the Home app or this dashboard.",
+            "You can't pick dry or fan-only mode from Apple Home.",
+            "If a login is refused, check the password in the Comfort app. Mitsubishi also rejects the right password for up to half an hour after several logins, so Hearth waits 30 minutes before trying again.",
+            "It needs the internet, because everything goes through Mitsubishi's cloud.",
+        ]
+    }
+}
+
 @derive(std.Json)
 pub struct Settings {
     pub username: str

@@ -1,0 +1,372 @@
+/// The dashboard's side of the bridge: who may use it, and what each request does. The page itself
+/// is in `src/ui/`.
+///
+/// There is no password. `hearth link` makes a link that works once; opening it gives the browser a
+/// random token in a cookie scripts cannot read, and it stays signed in. Only the token's hash is
+/// kept. Requests that change something must also carry a header that no other site can send.
+/// Plugin passwords and other secrets go in and never come out.
+namespace hearth.dashboard
+
+pub const VERSION: str = "0.1.0"
+const SECOND: u64 = 1_000_000_000
+const JSON: str = "application/json"
+const MAX_SESSIONS: u64 = 16
+const MAX_LINKS: u64 = 8
+const LINK_MINUTES: u64 = 15
+/// How many lines of activity come with the status, which the page asks for often.
+const RECENT: u64 = 12
+
+pub struct Answer {
+    status: str = "200 OK"
+    kind: str = JSON
+    cookie: str = ""
+    body: str
+}
+
+pub fn Answer.head(a: Answer) -> str {
+    let policy = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    let cookie = if a.cookie.len() == 0 { "" } else { "Set-Cookie: ${a.cookie}\r\n" }
+    "HTTP/1.1 ${a.status}\r\nContent-Type: ${a.kind}\r\nContent-Length: ${a.body.len()}\r\n${cookie}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: $policy\r\nConnection: close\r\n\r\n"
+}
+
+pub fn Answer.body(a: Answer) -> str { a.body.clone() }
+
+priv fn ok() -> Answer { Answer { body: "{}" } }
+
+priv fn refuse(move status: str, why: str) -> Answer {
+    Answer { status: move status, body: "{\"error\":${std.json.encode(why)}}" }
+}
+
+priv fn bad(why: str) -> Answer { refuse("400 Bad Request", why) }
+
+/// Saying that Hearth is about to restart tells the page to wait for it.
+priv fn restarting() -> Answer { Answer { body: "{\"restarting\":true}" } }
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+pub fn handle(mut h: hearth.hub.Hub, r: hearth.http.Incoming, now: u64) -> Answer
+    needs { hearth.native.Sys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Stdio }
+{
+    let what = "${r.method} ${r.path}"
+    if what == "GET /" { return Answer { kind: "text/html; charset=utf-8", body: hearth.ui.PAGE.clone() } }
+    if what == "GET /app.css" { return Answer { kind: "text/css; charset=utf-8", body: hearth.ui.STYLE.clone() } }
+    if what == "GET /app.js" { return Answer { kind: "text/javascript; charset=utf-8", body: hearth.ui.SCRIPT.clone() } }
+    if what == "GET /docs.html" { return Answer { kind: "text/html; charset=utf-8", body: hearth.ui.DOCS.clone() } }
+    if !std.text.starts_with(r.path, "/api/") { return refuse("404 Not Found", "There is nothing here.") }
+    if r.method != "GET" && hearth.http.header(r.head, "x-hearth") is .None {
+        return refuse("403 Forbidden", "This request did not come from the dashboard.")
+    }
+    let json = std.json.decode_value_bytes(r.body, 8) catch { _ => std.json.Value.Null }
+    let session = session_of(r.head)
+    let local = h.state.token.len() > 0 && (hearth.http.header(r.head, "authorization") ?? "") == "Bearer ${h.state.token}"
+    let signed_in = local || (session.len() > 0 && h.state.sessions.any { s => s == session })
+
+    if what == "GET /api/session" {
+        return Answer { body: "{\"signed_in\":$signed_in,\"name\":${std.json.encode(h.config.name)},\"started\":\"${h.started}\"}" }
+    }
+    if what == "POST /api/sign-in" { return sign_in(mut h, json, now) }
+    if !signed_in { return refuse("401 Unauthorized", "Sign in first.") }
+
+    if what == "GET /api/status" {
+        // `look=0` is for when nobody is looking at the devices.
+        if (hearth.http.query_value(r.query, "look") ?? "1") != "0" { h.look(now) }
+        return Answer { body: status(h, now) }
+    }
+    if what == "GET /api/activity" { return Answer { body: activity(h, now) } }
+    if what == "GET /api/settings" { return Answer { body: settings(h) } }
+    // For the command line alone: the dashboard only shows devices.
+    if what == "POST /api/write" && local { return write(mut h, json, now) }
+    if what == "PUT /api/settings" { return change_settings(mut h, json, now) }
+    if what == "POST /api/restart" {
+        h.restart(now)
+        return restarting()
+    }
+    if what == "POST /api/unpair" { return unpair(mut h, now) }
+    if what == "POST /api/logout" {
+        h.state.sessions.retain { s => s != session }
+        let _ = h.save()
+        return Answer { cookie: "hearth=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0", body: "{}" }
+    }
+    if what == "POST /api/link" { return link(mut h, now) }
+    if what == "POST /api/sign-out-all" {
+        h.state.sessions = []
+        h.links = []
+        if !h.save() { return refuse("500 Internal Server Error", "Hearth cannot write its state file.") }
+        return ok()
+    }
+    if std.text.starts_with(r.path, "/api/plugins/") {
+        let name = r.path["/api/plugins/".len()..].clone()
+        if r.method == "PUT" { return configure(mut h, name, json, now) }
+        if r.method == "DELETE" { return remove(mut h, name, now) }
+    }
+    refuse("404 Not Found", "There is nothing here.")
+}
+
+// ---- Who may use it --------------------------------------------------------------------------
+
+/// The hash of the browser's token, as kept in the state file.
+priv fn session_of(head: str) -> str {
+    let .Some(cookies) = hearth.http.header(head, "cookie") else { return "" }
+    for one in std.text.split(cookies, ";") {
+        let part = one.trim()
+        if std.text.starts_with(part, "hearth=") && part.len() > 40 { return hearth.hex.encode(std.crypto.sha512(part["hearth=".len()..])) }
+    }
+    ""
+}
+
+/// Makes a link that signs in one browser. The secret follows a `#`, so browsers never send it in
+/// an address and nothing logs it.
+priv fn link(mut h: hearth.hub.Hub, now: u64) -> Answer needs { hearth.native.Sys, std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => return refuse("500 Internal Server Error", "No random numbers are available.") }
+    let secret = hearth.hex.encode(bytes)
+    if h.links.len() >= MAX_LINKS { let _ = h.links.try_remove(0) }
+    h.links.push(hearth.hub.Link { hash: hearth.hex.encode(std.crypto.sha512(secret)), until: now + LINK_MINUTES * 60 * SECOND })
+    let a = hearth.native.multicast_address() ?? [127, 0, 0, 1]
+    Answer { body: "{\"url\":\"http://${a[0]}.${a[1]}.${a[2]}.${a[3]}:${h.config.web_port}/#/sign-in/$secret\",\"minutes\":$LINK_MINUTES}" }
+}
+
+/// Trades a link for a session. Each link works once.
+priv fn sign_in(mut h: hearth.hub.Hub, json: std.json.Value, now: u64) -> Answer
+    needs { hearth.native.Sys, std.sys.Random, std.os.Libc, std.sys.Stdio }
+{
+    let hash = hearth.hex.encode(std.crypto.sha512(text(json, "link")))
+    h.links.retain { l => l.until > now }
+    let before = h.links.len()
+    h.links.retain { l => l.hash != hash }
+    if h.links.len() == before { return bad("That link has expired or was already used.") }
+    let bytes = std.sys.Random.bytes(32) catch { _ => return refuse("500 Internal Server Error", "No random numbers are available.") }
+    let token = hearth.hex.encode(bytes)
+    while h.state.sessions.len() >= MAX_SESSIONS { let _ = h.state.sessions.try_remove(0) }
+    h.state.sessions.push(hearth.hex.encode(std.crypto.sha512(token)))
+    if !h.save() { return refuse("500 Internal Server Error", "Hearth cannot write its state file.") }
+    Answer { cookie: "hearth=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000", body: "{}" }
+}
+
+// ---- What it shows ---------------------------------------------------------------------------
+
+priv fn status(h: hearth.hub.Hub, now: u64) -> str needs { hearth.native.Sys } {
+    let w = std.json.Writer.new()
+    let phones: u64 = 0
+    for c in h.conns { if c.secure { phones += 1 } }
+    w.begin_object()
+    w.field_str("name", h.config.name)
+    w.field_u64("uptime", (now - h.started) / SECOND)
+    w.field_u64("memory", hearth.native.memory())
+    w.key("cpu")
+    if h.load is .Some(x) { w.f64((x * 100.0).round() / 100.0) } else { w.null() }
+    w.field_bool("open", h.open)
+    w.field_bool("paired", h.state.identity.paired())
+    w.field_u64("phones", phones)
+    w.key("plugins")
+    w.begin_array()
+    for p in 0..h.health.len() {
+        w.begin_object()
+        w.field_str("name", h.health[p].name)
+        w.field_str("title", if hearth.plugins.find(h.health[p].name) is .Some(a) { a.title.clone() } else { h.health[p].name.clone() })
+        w.field_str("problem", h.health[p].problem)
+        w.key("age")
+        if h.health[p].answered == 0 { w.null() } else { w.u64((now - h.health[p].answered) / SECOND) }
+        w.field_bool("checking", h.health[p].looking)
+        w.key("accessories")
+        h.database.write_status(p, mut w)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("notes")
+    write_notes(h, h.notes.len() - std.num.min(h.notes.len(), RECENT), now, mut w)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Everything still remembered, oldest first.
+priv fn activity(h: hearth.hub.Hub, now: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("activity")
+    write_notes(h, 0, now, mut w)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn write_notes(h: hearth.hub.Hub, from: u64, now: u64, mut w: std.json.Writer) {
+    w.begin_array()
+    for i in from..h.notes.len() {
+        let n = h.notes[i]
+        w.begin_object()
+        w.field_u64("age", (now - n.at) / SECOND)
+        w.field_str("text", n.text)
+        w.field_bool("bad", n.bad)
+        if n.change is .Some(c) {
+            w.field_str("by", c.by)
+            w.field_str("device", c.device)
+            w.field_str("service", c.service)
+            w.field_str("type", c.kind)
+            w.key("value")
+            hearth.database.write_value(mut w, c.value)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn settings(h: hearth.hub.Hub) -> str needs { hearth.native.Sys } {
+    let a = hearth.native.multicast_address() ?? [127, 0, 0, 1]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("version", VERSION)
+    w.field_str("name", h.config.name)
+    w.field_u64("port", h.config.port.to_u64())
+    w.field_u64("web_port", h.config.web_port.to_u64())
+    w.field_str("address", "${a[0]}.${a[1]}.${a[2]}.${a[3]}")
+    w.field_bool("paired", h.state.identity.paired())
+    w.field_str("code", h.state.identity.code)
+    w.field_u64("browsers", h.state.sessions.len())
+    w.field_str("config_file", h.config_path)
+    w.field_str("state_file", h.state_path)
+    w.key("plugins")
+    w.begin_array()
+    for about in hearth.plugins.all() {
+        let have = h.config.plugins.find_index { p => p.plugin == about.name }
+        w.begin_object()
+        w.field_str("name", about.name)
+        w.field_str("title", about.title)
+        w.field_str("summary", about.summary)
+        w.field_bool("added", have is .Some(_))
+        w.key("notes")
+        w.begin_array()
+        for n in about.notes { w.str(n) }
+        w.end_array()
+        w.key("fields")
+        w.begin_array()
+        for f in about.fields {
+            let value = if have is .Some(i) { text(h.config.plugins[i].settings, f.key) } else { "" }
+            w.begin_object()
+            w.field_str("key", f.key)
+            w.field_str("label", f.label)
+            w.field_str("help", f.help)
+            w.field_bool("secret", f.secret)
+            w.field_bool("required", f.required)
+            w.field_bool("set", value.len() > 0)
+            w.field_str("value", if f.secret { "" } else { value })
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+// ---- What it changes -------------------------------------------------------------------------
+
+/// Changes accessories exactly as HomeKit would, with the same checks.
+priv fn write(mut h: hearth.hub.Hub, json: std.json.Value, now: u64) -> Answer needs { hearth.native.Sys } {
+    let changed: Vec<hearth.database.Id> = []
+    let refused = false
+    let n: u64 = 0
+    while json.at_view(n) is .Some(item) {
+        n += 1
+        let id = hearth.database.Id { aid: hearth.hub.field_u64(item, "aid") ?? 0, iid: hearth.hub.field_u64(item, "iid") ?? 0 }
+        let .Some(value) = item.get_view("value") else {
+            refused = true
+            continue
+        }
+        let before = h.database.read(id)
+        match h.database.write(id, value) {
+            .Refused { status: _ } => refused = true,
+            .Ignored => {},
+            .Pass { plugin, write } => {
+                h.outbound.push(hearth.hub.Outbound { plugin, write: write.clone() })
+                changed.push(id)
+                if before != .Ok(write.value.clone()) { h.changed(id, write.value, "Command line", now) }
+            },
+        }
+    }
+    h.notify(changed, 0)
+    if refused || n == 0 { refuse("409 Conflict", "The device did not accept that.") } else { ok() }
+}
+
+/// Saves `next`, then restarts to use it.
+priv fn adopt(mut h: hearth.hub.Hub, move next: hearth.config.Config, now: u64) -> Answer needs { std.os.Libc } {
+    if hearth.config.problem(next) is .Some(why) { return bad("Not saved: $why.") }
+    if !hearth.config.save(h.config_path, next) { return refuse("500 Internal Server Error", "Hearth cannot write ${h.config_path}.") }
+    h.config = move next
+    h.restart(now)
+    restarting()
+}
+
+priv fn change_settings(mut h: hearth.hub.Hub, json: std.json.Value, now: u64) -> Answer
+    needs { std.sys.Net, std.os.Libc }
+{
+    let next = h.config.clone()
+    next.name = text(json, "name").trim()
+    let ports: Vec<u16> = []
+    for key in ["port", "web_port"] {
+        let n = hearth.hub.field_u64(json, key) ?? 0
+        if n < 1024 || n > 65535 { return bad("Ports must be from 1024 to 65535.") }
+        ports.push(n.to_u16())
+    }
+    // A port someone else holds would leave Hearth unable to start, and this page unreachable.
+    for p in ports {
+        if p != h.config.port && p != h.config.web_port && !hearth.server.port_free(p) { return bad("Port $p is already in use on this machine.") }
+    }
+    next.port = ports[0]
+    next.web_port = ports[1]
+    adopt(mut h, move next, now)
+}
+
+/// Adds a plugin or changes its settings. A secret left empty keeps its old value, and settings
+/// the plugin does not list are left alone.
+priv fn configure(mut h: hearth.hub.Hub, name: str, json: std.json.Value, now: u64) -> Answer needs { std.os.Libc } {
+    let .Some(about) = hearth.plugins.find(name) else { return refuse("404 Not Found", "There is no plugin called $name.") }
+    let have = h.config.plugins.find_index { p => p.plugin == name }
+    let old = if have is .Some(i) { h.config.plugins[i].settings.clone() } else { std.json.Value.Null }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if about.fields.any({ f => f.key == keys[i] }) { continue }
+            w.key(keys[i])
+            w.raw(values[i].encode()) catch { _ => return bad("The old settings are damaged.") }
+        }
+    }
+    for f in about.fields {
+        let value = text(json, f.key)
+        if value.len() == 0 && f.secret { value = text(old, f.key) }
+        if value.len() == 0 && f.required { return bad("${f.label} is missing.") }
+        if value.len() > 0 { w.field_str(f.key, value) }
+    }
+    w.end_object()
+    let made = std.json.Value.parse(std.json.Writer.finish(move w)) catch { _ => return bad("Those settings cannot be saved.") }
+    let next = h.config.clone()
+    if have is .Some(i) {
+        next.plugins[i].settings = move made
+    } else {
+        next.plugins.push(hearth.config.PluginConfig { plugin: name.clone(), settings: move made })
+    }
+    adopt(mut h, move next, now)
+}
+
+priv fn remove(mut h: hearth.hub.Hub, name: str, now: u64) -> Answer needs { std.os.Libc } {
+    let next = h.config.clone()
+    next.plugins.retain { p => p.plugin != name }
+    if next.plugins.len() == h.config.plugins.len() { return refuse("404 Not Found", "That plugin is not in use.") }
+    adopt(mut h, move next, now)
+}
+
+/// Becomes a new bridge to HomeKit, so that phones holding the old pairing cannot be confused.
+priv fn unpair(mut h: hearth.hub.Hub, now: u64) -> Answer needs { std.sys.Random, std.os.Libc, std.sys.Stdio } {
+    let fresh = hearth.pairing.new_identity() catch { _ => return refuse("500 Internal Server Error", "No random numbers are available.") }
+    let before = h.state.identity.clone()
+    h.state.identity = move fresh
+    if !h.save() {
+        h.state.identity = move before
+        return refuse("500 Internal Server Error", "Hearth cannot write its state file.")
+    }
+    h.restart(now)
+    restarting()
+}

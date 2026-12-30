@@ -1,0 +1,20 @@
+/// The dashboard's files, built into the program. The browser loads nothing from anywhere else.
+namespace hearth.ui
+
+pub const PAGE: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Hearth</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='13 12 74 74'%3E%3Cpath fill='%238f2415' d='M14 84V50A36 36 0 0 1 86 50V84Z'/%3E%3Cpath fill='%23e8552b' d='M26 84V50A24 24 0 0 1 74 50V84Z'/%3E%3Cpath fill='%23ffb14e' d='M38 84V50A12 12 0 0 1 62 50V84Z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app"></div>
+<div id="toast" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>
+"#

@@ -9,6 +9,10 @@ pub struct State {
     pub number: u64
     pub shape: str
     pub known: Vec<hearth.database.Known>
+    /// Lets the command line in: whoever can read this file may use Hearth.
+    pub token: str = ""
+    /// Hashes of the tokens of browsers that are signed in.
+    pub sessions: Vec<str>
 }
 
 /// Why the state file cannot be used. Starting over would silently unpair the bridge, so the
@@ -19,10 +23,17 @@ pub fn load(path: str) -> State needs { std.sys.Fs, std.sys.Random } fails { Bad
     let there = std.sys.Fs.exists(path) catch { _ => fail BadState { why: "cannot look at $path" } }
     if !there {
         let identity = hearth.pairing.new_identity() catch { _ => fail BadState { why: "no random numbers available" } }
-        return State { identity: move identity, number: 1, shape: "", known: [] }
+        return State { identity: move identity, number: 1, shape: "", known: [], sessions: [] }
     }
     let bytes = std.sys.Fs.read(path) catch { _ => fail BadState { why: "cannot read $path" } }
     std.json.decode_bytes<State>(bytes) catch { _ => fail BadState { why: "$path is damaged; restore it, or delete it to pair again" } }
+}
+
+/// The command line's token, read from the file of a running Hearth.
+pub fn token(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    let state = std.json.decode_bytes<State>(bytes) catch { _ => return .None }
+    .Some(state.token.clone())
 }
 
 /// Replaces the file in one step, readable only by its owner.

@@ -1,0 +1,152 @@
+/// Installs Hearth so the system runs it: systemd on Linux, launchd on a Mac.
+namespace hearth.service
+
+const LINUX_BINARY: str = "/usr/local/bin/hearth"
+const LINUX_UNIT: str = "/etc/systemd/system/hearth.service"
+const LINUX_CONFIG: str = "/var/lib/hearth/config.json"
+const MAC_LABEL: str = "hearth-bridge"
+
+/// The service runs as a user that exists only while it does, sees almost nothing of the system,
+/// and can write only to its own folder. Mitsubishi locks out accounts that log in too often, so
+/// it is not restarted in a hurry.
+const UNIT: str = r"[Unit]
+Description=Hearth HomeKit bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/hearth run --config /var/lib/hearth/config.json
+Restart=always
+RestartSec=30
+DynamicUser=yes
+StateDirectory=hearth
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/hearth
+UMask=0077
+MemoryMax=128M
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+"
+
+pub struct Failed { pub why: str }
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+priv fn mac_folder() -> str needs { std.sys.Env } { "${home()}/Library/Application Support/Hearth" }
+
+/// Where the configuration is unless someone says otherwise.
+pub fn default_config() -> str needs { hearth.native.Sys, std.sys.Env } {
+    if hearth.native.is_mac() { "${mac_folder()}/config.json" } else { LINUX_CONFIG.clone() }
+}
+
+/// Runs a program and returns what it printed.
+priv fn run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command(program)
+    c.args = move args
+    c.timeout_ns = 60_000_000_000
+    let out = std.sys.Process.run_status(c) catch { _ => fail Failed { why: "$program could not be run" } }
+    if out.status is .Code { code } && code == 0 { return out.stdout.clone() }
+    fail Failed { why: "$program failed: ${out.stderr.trim()}" }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.write_atomic(path, text) catch { _ => fail Failed { why: "cannot write $path" } }
+}
+
+/// Copies this program to `to`, whole or not at all.
+priv fn place(to: str) needs { std.sys.Process } fails { Failed } {
+    let me = std.sys.Process.self_path() catch { _ => fail Failed { why: "cannot tell where this program is" } }
+    if me == to { return }
+    let _ = run("install", ["-m", "755", me, "$to.new"])?
+    let _ = run("mv", ["-f", "$to.new", to.clone()])?
+}
+
+priv fn need_root() needs { std.sys.Fs } fails { Failed } {
+    if std.os.current_euid() is .Some(id) && id != 0 { fail Failed { why: "this needs root; run it with sudo" } }
+    if !(std.sys.Fs.exists("/run/systemd/system") catch { _ => false }) {
+        fail Failed { why: "this system does not use systemd; start `hearth run` some other way" }
+    }
+}
+
+priv fn mac_plist() -> str needs { std.sys.Env } { "${home()}/Library/LaunchAgents/$MAC_LABEL.plist" }
+
+priv fn mac_domain() -> str { "gui/${std.os.current_euid() ?? 501}" }
+
+/// Installs or upgrades. Running it again is safe and keeps the configuration.
+pub fn install() needs { hearth.native.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    if !hearth.native.is_mac() {
+        need_root()?
+        place(LINUX_BINARY)?
+        put(LINUX_UNIT, UNIT)?
+        let _ = run("chmod", ["644", LINUX_UNIT.clone()])?
+        let _ = run("systemctl", ["daemon-reload"])?
+        let _ = run("systemctl", ["enable", "hearth.service"])?
+        let _ = run("systemctl", ["restart", "hearth.service"])?
+        return
+    }
+    let folder = mac_folder()
+    let logs = "${home()}/Library/Logs"
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail Failed { why: "cannot create $folder" } }
+    std.sys.Fs.make_dir_all("${home()}/Library/LaunchAgents") catch { _ => fail Failed { why: "cannot create the LaunchAgents folder" } }
+    let _ = run("chmod", ["700", folder.clone()])?
+    place("$folder/hearth")?
+    put(mac_plist(), """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>Label</key><string>$MAC_LABEL</string>
+        <key>ProgramArguments</key><array><string>${xml(folder)}/hearth</string><string>run</string><string>--config</string><string>${xml(folder)}/config.json</string></array>
+        <key>WorkingDirectory</key><string>${xml(folder)}</string>
+        <key>RunAtLoad</key><true/>
+        <key>KeepAlive</key><true/>
+        <key>ThrottleInterval</key><integer>30</integer>
+        <key>StandardErrorPath</key><string>${xml(logs)}/Hearth.log</string>
+        </dict></plist>
+
+        """)?
+    let _ = try { run("launchctl", ["bootout", "${mac_domain()}/$MAC_LABEL"])? } catch { _ => "" }
+    // launchd finishes stopping the old one in its own time.
+    for _ in 0..20 {
+        let done = try {
+            let _ = run("launchctl", ["bootstrap", mac_domain(), mac_plist()])?
+            true
+        } catch { _ => false }
+        if done { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail Failed { why: "launchctl would not start Hearth" }
+}
+
+priv fn xml(s: str) -> str { std.text.replace(std.text.replace(s, "&", "&amp;"), "<", "&lt;") }
+
+/// Stops Hearth and removes the program, but not the configuration or the pairing.
+pub fn uninstall() -> str needs { hearth.native.Sys, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } {
+    if !hearth.native.is_mac() {
+        need_root()?
+        let _ = try { run("systemctl", ["disable", "--now", "hearth.service"])? } catch { _ => "" }
+        for path in [LINUX_UNIT, LINUX_BINARY] { std.sys.Fs.remove(path) catch { _ => {} } }
+        let _ = run("systemctl", ["daemon-reload"])?
+        return "/var/lib/hearth"
+    }
+    let _ = try { run("launchctl", ["bootout", "${mac_domain()}/$MAC_LABEL"])? } catch { _ => "" }
+    std.sys.Fs.remove(mac_plist()) catch { _ => {} }
+    std.sys.Fs.remove("${mac_folder()}/hearth") catch { _ => {} }
+    mac_folder()
+}
+
+/// How to read the log on this system.
+pub fn log_command() -> str needs { hearth.native.Sys } {
+    if hearth.native.is_mac() { "tail -n 50 ~/Library/Logs/Hearth.log" } else { "sudo journalctl -u hearth -n 50" }
+}

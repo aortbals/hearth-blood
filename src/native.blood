@@ -20,6 +20,11 @@ pub shareable extern service Sys {
     priv fn multicast_address(mut out: [u8]) -> i32 = "hearth_multicast_address"
     priv fn multicast_socket(address: [u8]) -> i32 = "hearth_multicast_socket"
     priv fn https(host: [u8], port: u16, ca: [u8], request: [u8], timeout_ms: u32, mut out: [u8]) -> i64 = "hearth_https"
+    priv fn restart(config: [u8]) -> i32 = "hearth_restart"
+    priv fn is_mac_() -> i32 = "hearth_is_mac"
+    priv fn memory_() -> i64 = "hearth_memory"
+    priv fn cpu_() -> i64 = "hearth_cpu"
+    priv fn echo_(on: i32) -> i32 = "hearth_echo"
 }
 
 priv fn done(code: i32, move out: Vec<u8>) -> Vec<u8> fails { CryptoError } {
@@ -88,6 +93,21 @@ pub fn modmuladd(a: [u8], b: [u8], c: [u8], modulus: [u8]) -> Vec<u8> needs { Sy
     let code = Sys.modmuladd(a, b, c, modulus, mut out)
     done(code, move out)?
 }
+
+/// Replaces this process with a fresh run of the same program, under the same process number so a
+/// service manager notices nothing. Returns only if that failed.
+pub fn restart(config: str) needs { Sys } { let _ = Sys.restart(config) }
+
+/// Bytes of memory in use, or 0 if unknown.
+pub fn memory() -> u64 needs { Sys } { std.num.max(Sys.memory_(), 0).to_u64() }
+
+/// Microseconds of processor time used since the process began.
+pub fn cpu() -> u64 needs { Sys } { std.num.max(Sys.cpu_(), 0).to_u64() }
+
+pub fn is_mac() -> bool needs { Sys } { Sys.is_mac_() == 1 }
+
+/// Whether the terminal shows what is typed.
+pub fn echo(on: bool) needs { Sys } { let _ = Sys.echo_(if on { 1 } else { 0 }) }
 
 /// Why an HTTPS exchange produced no response.
 @derive(Copy, Eq)

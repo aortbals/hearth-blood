@@ -183,7 +183,7 @@ pub fn Database.write(mut d: Database, id: Id, json: std.json.Value) -> Written 
     if !s.write { return .Refused { status: READ_ONLY } }
     if kind == hearth.plugin.Kind.Identify { return .Ignored }
     let plugin = d.entries[i].plugin
-    if !d.reachable(i) { return .Refused { status: UNREACHABLE } }
+    // A device last seen out of reach may be back, and an automation may be all that would find out.
     let .Some(value) = accept(d.entries[i].accessory.services[j].characteristics[k], json) else {
         return .Refused { status: INVALID }
     }
@@ -299,6 +299,64 @@ pub fn Database.document(d: Database, values: bool) -> str {
     w.end_array()
     w.end_object()
     std.json.Writer.finish(move w)
+}
+
+/// Adds a plugin's accessories to the dashboard's answer. Each value stands under Apple's
+/// identifier, with what is needed to change it.
+pub fn Database.write_status(d: Database, plugin: u64, mut w: std.json.Writer) {
+    w.begin_array()
+    for i in 0..d.entries.len() {
+        if d.entries[i].plugin != plugin { continue }
+        w.begin_object()
+        w.field_u64("aid", d.entries[i].aid)
+        w.field_str("name", d.entries[i].accessory.name)
+        w.field_str("model", d.entries[i].accessory.model)
+        w.field_bool("reachable", d.reachable(i))
+        w.key("services")
+        w.begin_array()
+        for s in d.entries[i].accessory.services {
+            if s.slot == 0 { continue }
+            w.begin_object()
+            w.field_str("type", s.kind.uuid())
+            w.key("values")
+            w.begin_object()
+            for c in s.characteristics {
+                let spec = c.kind.spec()
+                w.key(spec.uuid)
+                w.begin_object()
+                w.field_u64("iid", iid(s.slot, c.kind))
+                w.key("value")
+                write_value(mut w, c.value)
+                w.field_bool("write", spec.write)
+                if c.range is .Some(r) {
+                    w.field_f64("min", r.min)
+                    w.field_f64("max", r.max)
+                    w.field_f64("step", r.step)
+                }
+                if c.only.len() > 0 {
+                    w.key("only")
+                    w.begin_array()
+                    for n in c.only { w.i64(n) }
+                    w.end_array()
+                }
+                w.end_object()
+            }
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// What a value belongs to, for telling people about it.
+pub struct Label { pub device: str, pub service: str, pub kind: str }
+
+pub fn Database.label(d: Database, id: Id) -> Option<Label> {
+    let .Some(at) = d.find(id) else { return .None }
+    let a = d.entries[at.0].accessory
+    .Some(Label { device: a.name.clone(), service: a.services[at.1].kind.uuid(), kind: a.services[at.1].characteristics[at.2].kind.spec().uuid.clone() })
 }
 
 /// Adds the metadata a `/characteristics?meta=1` request asks for.

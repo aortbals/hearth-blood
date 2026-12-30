@@ -1,0 +1,129 @@
+namespace hearth.ui
+
+pub const DOCS: str = r##"<div id="d-start">
+<h2>Getting started</h2>
+<ol>
+<li><b>Add a plugin.</b> On <a href='#/plugins'>Plugins</a>, choose one and enter what it asks for. Your devices appear on Home within a minute.</li>
+<li><b>Pair with Apple Home.</b> Copy the setup code from <a href='#/settings'>Settings</a>. On an iPhone on the same network, open Home, choose Add Accessory, then More options, and pick this bridge.</li>
+<li><b>Accept the warning.</b> Apple shows it for any bridge it hasn't certified.</li>
+</ol>
+<p>Now you can use the Home app and Siri. This dashboard is for setup and for checking that everything works.</p>
+<h3>Keep a backup</h3>
+<p>The two files listed under System in Settings hold your configuration and your pairing. If you lose the pairing file, you'll have to pair again and redo your rooms and automations. Both files contain passwords or keys, so keep backups private.</p>
+</div>
+
+<div id="d-how">
+<h2>Architecture</h2>
+<p>Hearth sits between Apple Home and your devices. It talks to Apple Home as a HomeKit bridge, and uses a plugin to talk to each kind of device.</p>
+<div class="flow">
+<div><b>Apple Home</b>Encrypted, on your network</div><span aria-hidden="true">&#8596;</span>
+<div><b>Event loop</b>Pairing, devices, events, dashboard</div><span aria-hidden="true">&#8596;</span>
+<div><b>Plugin</b>Each on its own thread</div><span aria-hidden="true">&#8596;</span>
+<div><b>Device</b>Or its maker's cloud</div>
+</div>
+<h3>One loop, and a thread for each plugin</h3>
+<p>The event loop handles phones, browsers and Bonjour, and never waits for a plugin. Each plugin runs on its own thread, so a slow cloud holds up only its own devices. The two exchange messages and share no memory.</p>
+<h3>What happens when you change something</h3>
+<ol>
+<li>Hearth checks the value and shows it on every phone at once.</li>
+<li>It waits 0.3 seconds for more, so dragging a slider sends one command.</li>
+<li>The plugin sends the command. If that fails, the old value comes back.</li>
+<li>Ten seconds later Hearth reads the device again. An answer older than your change is ignored, so it cannot undo it.</li>
+</ol>
+<p>Changes from the command line take the same path as changes from a phone.</p>
+<h3>When something breaks</h3>
+<ul>
+<li>Devices are read when you open the Home app or this dashboard, and just after a change. Otherwise Hearth leaves them alone.</li>
+<li>If a read fails, Hearth keeps trying for about 5 minutes, then waits until you look again. After three failures in a row the devices show "No Response".</li>
+<li>Apple Home ties rooms and automations to a number for each accessory. Hearth never changes those numbers.</li>
+<li>After a restart, Hearth stays hidden from Apple Home until its known devices have answered, or Home would forget their rooms. A plugin that cannot start therefore keeps the others out of Home until you fix or remove it.</li>
+</ul>
+<h3>What is kept</h3>
+<table>
+<tr><th>File</th><th>Holds</th></tr>
+<tr><td><code>config.json</code></td><td>Name, ports, plugins and their settings, including passwords</td></tr>
+<tr><td><code>hearth-state.json</code></td><td>The pairing, accessory numbers and who may use this dashboard</td></tr>
+</table>
+<p>The last 500 lines of activity are kept in memory, and start again after a restart.</p>
+<h3>Safety</h3>
+<ul>
+<li>A plugin can use only what it declares. The compiler refuses the rest, such as files or another plugin. It can still send its own settings anywhere over HTTPS, so read a plugin you didn't write.</li>
+<li>Passwords you enter are stored on this machine, readable only by Hearth and its administrator, and never shown again.</li>
+<li>You sign in to this dashboard with a link that works once, so there is no password to guess. It uses plain HTTP, though. Use it on a network you trust, and do not open its port to the internet.</li>
+</ul>
+<p>The repository's <code>ARCHITECTURE.md</code> goes further, including the trade-offs.</p>
+</div>
+
+<div id="d-write">
+<h2>Write a plugin with an agent</h2>
+<p>You don't need to know Blood. Describe the device, then paste the prompt below into a coding agent such as Claude Code, running in a copy of the Hearth repository.</p>
+<div class="field"><label for="what">What should it control?</label><textarea id="what" rows="2" placeholder="My garage door opener from Acme. I want to open and close it and see whether it is open."></textarea></div>
+<div class="field"><label for="links">Anything that shows how? (optional)</label><textarea id="links" rows="2" placeholder="Links to API documentation, or to a Home Assistant or Homebridge plugin"></textarea></div>
+<h3>Prompt</h3>
+<pre class="wrap" id="brief" data-copy>Write a Hearth plugin in this repository.
+
+What it should control: [DEVICE]
+
+How the device is controlled: [LINKS]
+
+Start by running `hearth docs`, or reading src/ui/guide.blood, and follow it. It explains the plugin API, the steps, the rules and how to test.
+
+Before writing code, tell me how you will talk to the device and which accessories and controls will appear in Apple Home. If you cannot find out how the device is controlled, stop and say so rather than guess.
+
+When you need an account or a key, ask me to enter it with `hearth plugins add NAME`. Do not ask me to paste it to you, and never write it in a file.
+
+You are done when `blood check` and `blood test` pass with tests for reading, each change, a refused change and an expired login, and you have shown me the plugin working with `hearth devices`.</pre>
+<h3>What you do</h3>
+<ol>
+<li>Check the agent's plan. Does the list of controls match what you want in Home?</li>
+<li>When it is ready, enter your account yourself, in the dashboard or with <code>hearth plugins add</code>.</li>
+<li>Try each control while you watch the device.</li>
+<li>Install the new version over the old one with <code>sudo ./hearth install</code>. Your configuration and pairing stay.</li>
+</ol>
+<h3>What a plugin is</h3>
+<p>Just two functions. Hearth handles the rest.</p>
+<table>
+<tr><th>Function</th><th>What it does</th></tr>
+<tr><td><code>refresh</code></td><td>Reads your devices and their current state</td></tr>
+<tr><td><code>apply</code></td><td>Makes a change and returns the new state</td></tr>
+</table>
+<p>It also lists the settings it needs, and the form in Plugins is made from that list.</p>
+</div>
+
+<div id="d-cli">
+<h2>Command line</h2>
+<p>You can do the same things from a terminal. Add <code>--json</code> to use a command in a script or with an agent. On Linux, put <code>sudo</code> in front.</p>
+<table>
+<tr><th>Dashboard</th><th>Command</th></tr>
+<tr><td>Home</td><td><code>hearth status</code><br><code>hearth devices</code></td></tr>
+<tr><td>Activity</td><td><code>hearth activity</code></td></tr>
+<tr><td>Apple Home only. For scripts:</td><td><code>hearth set Office mode=heat heat-to=70F</code><br><code>hearth set "Office Fan" speed=auto</code></td></tr>
+<tr><td>Plugins</td><td><code>hearth plugins</code><br><code>hearth plugins add comfort</code><br><code>hearth plugins set comfort password=-</code><br><code>hearth plugins remove comfort</code></td></tr>
+<tr><td>Apple Home</td><td><code>hearth pair</code><br><code>hearth unpair --yes</code></td></tr>
+<tr><td>Settings</td><td><code>hearth settings</code><br><code>hearth settings set name=Hearth</code><br><code>hearth link</code><br><code>hearth sign-out-all</code><br><code>hearth restart</code></td></tr>
+<tr><td>Docs</td><td><code>hearth docs</code></td></tr>
+</table>
+<h3>Let an agent run it</h3>
+<p>Give an agent on this machine this line:</p>
+<pre data-copy>Run `hearth help` to see how to control and configure my Hearth bridge. Use --json. Never ask me for a password. If one is needed, tell me which command to run.</pre>
+</div>
+
+<div id="d-trouble">
+<h2>Troubleshooting</h2>
+<h3>Something about one device or account</h3>
+<p>Open its plugin under <a href='#/plugins'>Plugins</a>. You'll see what went wrong and tips for that plugin.</p>
+<h3>No Response in Apple Home</h3>
+<p>See whether the maker's own app can control the device. If it can't, the problem is the device's Wi-Fi or the maker's service. If it can, look at Home here for the reason.</p>
+<h3>Apple Home can't find the bridge</h3>
+<ul>
+<li>The iPhone must be on the same network as Hearth, not on a guest network or a VPN.</li>
+<li>A firewall on this machine must allow the two ports in Settings over TCP, and UDP port 5353.</li>
+<li>While Hearth waits for its devices after a restart, it stays hidden.</li>
+</ul>
+<h3>Signed out, or using a new browser</h3>
+<p>On the machine that runs Hearth, run <code>sudo hearth link</code> and open the link it prints.</p>
+<h3>Read the log</h3>
+<pre data-copy>sudo journalctl -u hearth -n 50</pre>
+<p>On a Mac, open <code>~/Library/Logs/Hearth.log</code>.</p>
+</div>
+"##

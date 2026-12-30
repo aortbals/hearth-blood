@@ -16,9 +16,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#endif
 
 #include <openssl/aead.h>
 #include <openssl/bn.h>
@@ -38,6 +44,72 @@ int32_t hearth_hkdf_sha512(const uint8_t *ikm, size_t ikm_len, const uint8_t *sa
                            const uint8_t *info, size_t info_len, uint8_t *out, size_t out_len) {
     ERR_clear_error();
     return HKDF(out, out_len, EVP_sha512(), ikm, ikm_len, salt, salt_len, info, info_len) == 1 ? OK : E_CRYPTO;
+}
+
+/* Runs this program again in place, as `hearth run --config PATH`. Returns only on failure. */
+int32_t hearth_restart(const uint8_t *arg, size_t arg_len) {
+    char exe[4096], argument[4096];
+    if (arg_len == 0 || arg_len >= sizeof argument || memchr(arg, 0, arg_len)) return E_ARG;
+    memcpy(argument, arg, arg_len);
+    argument[arg_len] = 0;
+#ifdef __APPLE__
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0) return E_ARG;
+#else
+    /* By its own path, so it keeps its name; by the link if an upgrade has replaced the file. */
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) exe[n] = 0;
+    if (n <= 0 || access(exe, X_OK) != 0) memcpy(exe, "/proc/self/exe", sizeof "/proc/self/exe");
+#endif
+    /* Sockets must not outlive this run, and signals it blocked must reach the next. */
+    long most = sysconf(_SC_OPEN_MAX);
+    if (most < 0 || most > 65536) most = 65536;
+    for (int fd = 3; fd < most; fd++) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    sigset_t none;
+    sigemptyset(&none);
+    (void)pthread_sigmask(SIG_SETMASK, &none, NULL);
+    char *argv[] = {exe, "run", "--config", argument, NULL};
+    execv(exe, argv);
+    return E_IO;
+}
+
+/* Bytes of memory in use now, or 0 if the system won't say. */
+int64_t hearth_memory(void) {
+#ifdef __APPLE__
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (int64_t)info.phys_footprint;
+#else
+    long long all = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    if (fscanf(f, "%lld %lld", &all, &resident) != 2) resident = 0;
+    fclose(f);
+    return resident * sysconf(_SC_PAGESIZE);
+#endif
+}
+
+/* Microseconds of processor time used so far, by every thread. */
+int64_t hearth_cpu(void) {
+    struct rusage r;
+    if (getrusage(RUSAGE_SELF, &r) != 0) return 0;
+    return (int64_t)(r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1000000 + r.ru_utime.tv_usec + r.ru_stime.tv_usec;
+}
+
+int32_t hearth_is_mac(void) {
+#ifdef __APPLE__
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int32_t hearth_echo(int32_t on) {
+    struct termios t;
+    if (tcgetattr(STDIN_FILENO, &t) != 0) return E_IO;
+    if (on) t.c_lflag |= (tcflag_t)ECHO; else t.c_lflag &= ~(tcflag_t)ECHO;
+    return tcsetattr(STDIN_FILENO, TCSAFLUSH, &t) == 0 ? OK : E_IO;
 }
 
 int32_t hearth_x25519_public(const uint8_t *priv, size_t priv_len, uint8_t *out, size_t out_len) {

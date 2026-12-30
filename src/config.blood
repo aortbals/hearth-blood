@@ -1,0 +1,96 @@
+/// The configuration file. The dashboard edits it, and so can a person.
+namespace hearth.config
+
+@derive(std.Json)
+pub struct Config {
+    pub name: str = "Hearth"
+    pub port: u16 = 51827
+    /// The dashboard's port. The command line uses it too.
+    pub web_port: u16 = 51828
+    /// Where pairings are kept. A relative path starts from this file's folder.
+    pub state: str = "hearth-state.json"
+    /// Certificates to trust. Left out, the system's own are found.
+    pub ca_file: Option<str>
+    pub plugins: Vec<PluginConfig>
+}
+
+@derive(std.Json)
+pub struct PluginConfig { pub plugin: str, pub settings: std.json.Value }
+
+pub struct Stop { pub why: str }
+
+/// Reads the file, or starts one if there is none.
+pub fn load(path: str) -> Config needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Stop } {
+    let there = std.sys.Fs.exists(path) catch { _ => fail Stop { why: "cannot look at $path" } }
+    if !there {
+        let fresh = Config { ca_file: .None, plugins: [] }
+        if !save(path, fresh) { fail Stop { why: "cannot create $path" } }
+        std.sys.Stdio.eprintln("started a new configuration in $path")
+        return fresh
+    }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail Stop { why: "cannot read $path" } }
+    let config = std.json.decode_bytes<Config>(bytes) catch { _ => fail Stop { why: "$path is not a valid configuration" } }
+    let info: Option<std.sys.Stat> = try { std.sys.Fs.stat(path)? }
+    if info is .Some(s) && s.mode % 64 != 0 {
+        std.sys.Stdio.eprintln("warning: other users can read $path, which holds passwords; run: chmod 600 $path")
+    }
+    if problem(config) is .Some(why) { fail Stop { why: "$path: $why" } }
+    config
+}
+
+/// Replaces the file in one step, readable only by its owner.
+pub fn save(path: str, config: Config) -> bool needs { std.os.Libc } {
+    try {
+        std.os.save_atomic(path, std.json.encode(config))?
+        true
+    } catch { _ => false }
+}
+
+pub fn state_path(config: Config, path: str) -> str {
+    if std.text.starts_with(config.state, "/") { return config.state.clone() }
+    let parts = std.text.split(path, "/")
+    let folder = path[0..path.len() - parts[parts.len() - 1].len()].clone()
+    "$folder${config.state}"
+}
+
+/// What is wrong with `config`, if anything.
+pub fn problem(config: Config) -> Option<str> {
+    if config.name.trim().len() == 0 || config.name.len() > 48 { return .Some("the name must be 1 to 48 bytes long") }
+    if config.port < 1024 || config.web_port < 1024 { return .Some("ports must be from 1024 to 65535") }
+    if config.port == config.web_port { return .Some("HomeKit and the dashboard need different ports") }
+    for i in 0..config.plugins.len() {
+        let name = config.plugins[i].plugin
+        if hearth.plugins.find(name) is .None { return .Some("there is no plugin called $name") }
+        for j in 0..i {
+            if config.plugins[j].plugin == name { return .Some("plugin $name is listed twice") }
+        }
+    }
+    .None
+}
+
+/// The system's certificates, wherever this system keeps them.
+pub fn certificates(config: Config) -> str needs { std.sys.Fs } {
+    if config.ca_file is .Some(path) { return path.clone() }
+    let usual: Vec<str> = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"]
+    for path in usual {
+        if std.sys.Fs.exists(path) catch { _ => false } { return path.clone() }
+    }
+    usual[0].clone()
+}
+
+test "the state file is found beside the configuration" {
+    let c = Config { ca_file: .None, plugins: [] }
+    assert state_path(c, "/var/lib/hearth/config.json") == "/var/lib/hearth/hearth-state.json"
+    assert state_path(c, "config.json") == "hearth-state.json"
+    c.state = "/elsewhere/s.json"
+    assert state_path(c, "/a/b.json") == "/elsewhere/s.json"
+}
+
+test "bad configurations are explained" {
+    let good = Config { ca_file: .None, plugins: [] }
+    assert problem(good) is .None
+    assert problem(Config { name: " ", ca_file: .None, plugins: [] }) is .Some(_)
+    assert problem(Config { port: 80, ca_file: .None, plugins: [] }) is .Some(_)
+    assert problem(Config { port: 5000, web_port: 5000, ca_file: .None, plugins: [] }) is .Some(_)
+    assert problem(Config { ca_file: .None, plugins: [PluginConfig { plugin: "nope", settings: .Null }] }) is .Some(_)
+}

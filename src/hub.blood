@@ -5,6 +5,15 @@ namespace hearth.hub
 const JSON: str = "application/hap+json"
 const TLV: str = "application/pairing+tlv8"
 const MAX_INPUT: u64 = 80_000
+const MAX_NOTES: u64 = 500
+/// How often Hearth's own processor time is measured.
+const MEASURE: u64 = 60_000_000_000
+/// The least time between looks at a plugin's devices, however often anyone asks.
+const LOOK_GAP: u64 = 30_000_000_000
+/// An answer this recent is as good as a new one.
+const FRESH: u64 = 10_000_000_000
+/// Changes to one thing this close together are one line of activity.
+const SAME_CHANGE: u64 = 10_000_000_000
 
 pub struct Conn {
     pub id: u64
@@ -17,6 +26,8 @@ pub struct Conn {
     /// Close once `output` is sent.
     pub closing: bool
     pub secure: bool
+    /// A browser at the dashboard. It can never reach HomeKit's side, nor a phone the dashboard's.
+    pub web: bool
     priv raw: std.bytes.Bytes
     priv input: std.bytes.Bytes
     priv session: hearth.session.Session
@@ -30,9 +41,9 @@ pub struct Conn {
 @derive(Copy)
 priv struct Promise { pid: u64, until: u64 }
 
-pub fn Conn.new(id: u64, fd: i32, now: u64) -> Conn {
+pub fn Conn.new(id: u64, fd: i32, now: u64, web: bool) -> Conn {
     Conn {
-        id, fd, seen: now, output: std.bytes.Bytes.new(), sent: 0, closing: false, secure: false
+        id, fd, seen: now, output: std.bytes.Bytes.new(), sent: 0, closing: false, secure: false, web
         raw: std.bytes.Bytes.new(), input: std.bytes.Bytes.new()
         session: hearth.session.Session.none(), verify: hearth.pairing.Verify.new()
         controller: "", watching: [], promised: .None
@@ -45,25 +56,69 @@ pub struct Hub {
     pub conns: Vec<Conn>
     /// Accepted writes not yet handed to their plugins.
     pub outbound: Vec<Outbound>
+    /// How each plugin is doing.
+    pub health: Vec<Health>
+    pub config: hearth.config.Config
+    pub config_path: str
+    pub state_path: str
+    /// Links that can still sign a browser in.
+    pub links: Vec<Link>
+    pub restart_at: Option<u64>
+    pub notes: Vec<Note>
+    /// Processor time as a percentage of one core, over the last full minute.
+    pub load: Option<f64>
+    priv cpu: u64
+    priv measure_at: u64
+    pub started: u64
+    /// Whether HomeKit can connect yet.
+    pub open: bool
     /// Set when what Bonjour announces has changed.
     pub announce: bool
-    priv path: str
     priv setup: hearth.pairing.Setup
 }
 
+/// How a plugin is doing.
+pub struct Health {
+    pub name: str
+    /// What went wrong last, or empty while all is well.
+    pub problem: str
+    /// When it last answered, on the monotonic clock, or 0 if it never has.
+    pub answered: u64
+    /// Someone is looking, so its devices should be read as soon as that is allowed.
+    pub wanted: bool
+    /// It has been asked to read them and has not answered yet.
+    pub looking: bool
+    /// When it was last asked, or 0.
+    pub looked: u64
+}
+
+/// A sign-in link, known only by the hash of its secret.
+pub struct Link { pub hash: str, pub until: u64 }
+
+/// A line of recent activity: `text`, or a value that changed.
+pub struct Note { pub at: u64, pub text: str, pub bad: bool, pub change: Option<Change> }
+
+pub struct Change { pub id: hearth.database.Id, pub by: str, pub device: str, pub service: str, pub kind: str, pub value: hearth.plugin.Value }
+
 pub struct Outbound { pub plugin: u64, pub write: hearth.plugin.Write }
 
-pub fn Hub.new(move state: hearth.state.State, name: str, move plugins: Vec<str>, move path: str) -> Hub {
-    let database = hearth.database.Database.new(name.clone(), state.identity.id.clone(), move plugins, state.known.clone())
+pub fn Hub.new(move state: hearth.state.State, move config: hearth.config.Config, move config_path: str, now: u64) -> Hub {
+    let plugins: Vec<str> = []
+    for p in config.plugins { plugins.push(p.plugin.clone()) }
+    let health: Vec<Health> = []
+    for p in plugins { health.push(Health { name: p.clone(), problem: "", answered: 0, wanted: false, looking: false, looked: 0 }) }
+    let database = hearth.database.Database.new(config.name.clone(), state.identity.id.clone(), move plugins, state.known.clone())
     Hub {
         state: move state, database: move database, conns: [], outbound: [], announce: true
-        path: move path, setup: hearth.pairing.Setup.new()
+        health: move health, state_path: hearth.config.state_path(config, config_path), config: move config, config_path: move config_path
+        links: [], restart_at: .None, notes: [], load: .None, cpu: 0, measure_at: 0, started: now, open: false
+        setup: hearth.pairing.Setup.new()
     }
 }
 
 /// Takes bytes that arrived on connection `i` and queues the answers.
 pub fn Hub.receive(mut h: Hub, i: u64, bytes: [u8], now: u64)
-    needs { hearth.native.Sys, std.sys.Random, std.os.Libc, std.sys.Stdio }
+    needs { hearth.native.Sys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Stdio }
 {
     h.conns[i].seen = now
     if h.conns[i].secure {
@@ -92,6 +147,10 @@ pub fn Hub.receive(mut h: Hub, i: u64, bytes: [u8], now: u64)
             },
             .Whole { request } => {
                 h.conns[i].input.consume(request.used)
+                if h.conns[i].web {
+                    h.show(i, request, now)
+                    break
+                }
                 let before = h.conns[i].secure
                 h.handle(i, request, now)
                 // Nothing may follow the last plain request until its answer has arrived.
@@ -108,7 +167,7 @@ pub fn Hub.drop(mut h: Hub, i: u64) {
 }
 
 /// Queues one message, encrypted once the connection is.
-priv fn Conn.queue(mut c: Conn, head: str, body: [u8]) needs { hearth.native.Sys } {
+pub fn Conn.queue(mut c: Conn, head: str, body: [u8]) needs { hearth.native.Sys } {
     let all = std.bytes.Bytes.with_capacity(head.len() + body.len())
     all.push_str(head)
     all.push_bytes(body)
@@ -133,10 +192,10 @@ priv fn Conn.status(mut c: Conn, status: str, code: i64) needs { hearth.native.S
     c.respond(status, JSON, "{\"status\":$code}")
 }
 
-priv fn Hub.save(mut h: Hub) -> bool needs { std.os.Libc, std.sys.Stdio } {
+pub fn Hub.save(mut h: Hub) -> bool needs { std.os.Libc, std.sys.Stdio } {
     h.state.known = h.database.known()
-    if hearth.state.save(h.path, h.state) { return true }
-    std.sys.Stdio.eprintln("cannot write ${h.path}")
+    if hearth.state.save(h.state_path, h.state) { return true }
+    std.sys.Stdio.eprintln("cannot write ${h.state_path}")
     false
 }
 
@@ -147,7 +206,7 @@ priv fn Hub.handle(mut h: Hub, i: u64, r: hearth.http.Incoming, now: u64)
     if what == "POST /pair-setup" {
         let before = h.state.identity.clone()
         let reply = h.setup.handle(mut h.state.identity, h.conns[i].id, r.body)
-        h.finish(i, move reply, before)
+        h.finish(i, move reply, before, now)
         return
     }
     if what == "POST /pair-verify" {
@@ -174,6 +233,8 @@ priv fn Hub.handle(mut h: Hub, i: u64, r: hearth.http.Incoming, now: u64)
         h.conns[i].status("470 Connection Authorization Required", -70401)
         return
     }
+    // A phone reads when someone opens the Home app. It gets what is known now, and any news follows.
+    if r.method == "GET" { h.look(now) }
     if what == "GET /accessories" {
         h.conns[i].respond("200 OK", JSON, h.database.document(true))
     } else if what == "GET /characteristics" {
@@ -185,14 +246,77 @@ priv fn Hub.handle(mut h: Hub, i: u64, r: hearth.http.Incoming, now: u64)
     } else if what == "POST /pairings" {
         let before = h.state.identity.clone()
         let reply = hearth.pairing.manage(mut h.state.identity, h.conns[i].controller, r.body)
-        h.finish(i, move reply, before)
+        h.finish(i, move reply, before, now)
     } else {
         h.conns[i].respond("404 Not Found", JSON, "")
     }
 }
 
+/// Answers a browser. One answer per connection, so none lingers.
+priv fn Hub.show(mut h: Hub, i: u64, r: hearth.http.Incoming, now: u64)
+    needs { hearth.native.Sys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Stdio }
+{
+    let answer = hearth.dashboard.handle(mut h, r, now)
+    h.conns[i].queue(answer.head(), answer.body())
+    h.conns[i].closing = true
+}
+
+/// Restarts in a moment, once answers are sent and pending changes are on their way.
+pub fn Hub.restart(mut h: Hub, now: u64) { h.restart_at = .Some(now + 1_000_000_000) }
+
+/// Adds a line to the log and to the dashboard's recent activity.
+pub fn Hub.note(mut h: Hub, line: str, bad: bool, now: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+    h.remember(line, bad, now)
+}
+
+/// Adds a line to the dashboard's recent activity alone.
+pub fn Hub.remember(mut h: Hub, line: str, bad: bool, now: u64) {
+    if h.notes.len() >= MAX_NOTES { let _ = h.notes.try_remove(0) }
+    h.notes.push(Note { at: now, text: line.clone(), bad, change: .None })
+}
+
+/// Adds a changed value to the recent activity. A run of changes to the same thing is one line.
+pub fn Hub.changed(mut h: Hub, id: hearth.database.Id, value: hearth.plugin.Value, by: str, now: u64) {
+    let .Some(label) = h.database.label(id) else { return }
+    if h.notes.len() > 0 {
+        let last = h.notes.len() - 1
+        if h.notes[last].change is .Some(c) && c.id == id && c.by == by && now < h.notes[last].at + SAME_CHANGE {
+            let _ = h.notes.try_remove(last)
+        }
+    }
+    h.remember("", false, now)
+    let last = h.notes.len() - 1
+    h.notes[last].change = .Some(Change { id, by: by.clone(), device: label.device.clone(), service: label.service.clone(), kind: label.kind.clone(), value: value.clone() })
+}
+
+/// Someone is looking at the devices: asks for a fresh reading unless there is one, or one is coming.
+pub fn Hub.look(mut h: Hub, now: u64) {
+    for i in 0..h.health.len() {
+        // One that has never answered is already trying.
+        if h.health[i].answered == 0 || h.health[i].looking || now < h.health[i].answered + FRESH { continue }
+        h.health[i].wanted = true
+        h.health[i].looking = h.may_look(i, now)
+    }
+}
+
+/// Whether plugin `i` may be asked to look now.
+pub fn Hub.may_look(h: Hub, i: u64, now: u64) -> bool { h.health[i].looked == 0 || now >= h.health[i].looked + LOOK_GAP }
+
+/// Works out how much processor time Hearth uses.
+pub fn Hub.measure(mut h: Hub, now: u64) needs { hearth.native.Sys } {
+    if now < h.measure_at { return }
+    let cpu = hearth.native.cpu()
+    if h.cpu > 0 && cpu >= h.cpu {
+        // Microseconds of work over nanoseconds of time, as a percentage.
+        h.load = .Some((cpu - h.cpu).to_f64() * 100_000.0 / (now + MEASURE - h.measure_at).to_f64())
+    }
+    h.cpu = cpu
+    h.measure_at = now + MEASURE
+}
+
 /// Saves a changed controller list before confirming it, or undoes the change.
-priv fn Hub.finish(mut h: Hub, i: u64, move reply: hearth.pairing.Reply, before: hearth.pairing.Identity)
+priv fn Hub.finish(mut h: Hub, i: u64, move reply: hearth.pairing.Reply, before: hearth.pairing.Identity, now: u64)
     needs { hearth.native.Sys, std.os.Libc, std.sys.Stdio }
 {
     if !(reply.outcome is .Changed) {
@@ -207,7 +331,7 @@ priv fn Hub.finish(mut h: Hub, i: u64, move reply: hearth.pairing.Reply, before:
     h.conns[i].respond("200 OK", TLV, reply.body)
     if before.paired() != h.state.identity.paired() {
         h.announce = true
-        std.sys.Stdio.eprintln(if before.paired() { "unpaired from HomeKit" } else { "paired with HomeKit" })
+        h.note(if before.paired() { "unpaired from HomeKit" } else { "paired with HomeKit" }, false, now)
     }
     // A controller that was removed loses its open connections too.
     for j in 0..h.conns.len() {
@@ -264,7 +388,7 @@ priv fn Hub.read(mut h: Hub, i: u64, query: str) needs { hearth.native.Sys } {
     h.conns[i].respond(if bad { "207 Multi-Status" } else { "200 OK" }, JSON, std.json.Writer.finish(move w))
 }
 
-priv fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+pub fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
     let .Some(x) = v.get_view(key) else { return .None }
     x.as_u64()
 }
@@ -315,12 +439,14 @@ priv fn Hub.write(mut h: Hub, i: u64, body: [u8], now: u64) needs { hearth.nativ
             }
         }
         if status == 0 && item.get_view("value") is .Some(value) {
+            let before = h.database.read(id)
             match h.database.write(id, value) {
                 .Refused { status: code } => status = code,
                 .Ignored => {},
                 .Pass { plugin, write } => {
                     h.outbound.push(Outbound { plugin, write: write.clone() })
                     changed.push(id)
+                    if before != .Ok(write.value.clone()) { h.changed(id, write.value, "Apple Home", now) }
                 },
             }
         }
@@ -379,14 +505,15 @@ pub fn Hub.notify(mut h: Hub, ids: Vec<hearth.database.Id>, except: u64) needs {
 
 /// Takes a plugin's report: new values go to subscribers, and a new shape raises the number that
 /// tells controllers to read everything again.
-pub fn Hub.report(mut h: Hub, plugin: u64, accessories: Option<Vec<hearth.plugin.Accessory>>)
+pub fn Hub.report(mut h: Hub, plugin: u64, accessories: Option<Vec<hearth.plugin.Accessory>>, offline: bool)
     needs { hearth.native.Sys, std.os.Libc, std.sys.Stdio }
 {
     let .Some(all) = accessories else {
-        h.database.offline(plugin)
+        if offline { h.database.offline(plugin) }
         return
     }
     let changed = h.database.update(plugin, all.clone())
+    if offline { h.database.offline(plugin) }
     let shape = hearth.hex.encode(std.crypto.sha512(h.database.document(false)))
     if shape != h.state.shape {
         h.state.shape = move shape

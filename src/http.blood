@@ -11,6 +11,8 @@ pub struct Incoming {
     pub method: str
     pub path: str
     pub query: str
+    /// Everything before the blank line.
+    pub head: str
     pub body: Vec<u8>
     /// How many bytes of input this request took.
     pub used: u64
@@ -44,6 +46,7 @@ pub fn parse(bytes: [u8]) -> Parsed {
             method: words[0].clone()
             path: target[0].clone()
             query: if target.len() > 1 { target[1].clone() } else { "" }
+            head: head.clone()
             body: bytes[end + 4..used].to_vec()
             used
         }
@@ -51,7 +54,7 @@ pub fn parse(bytes: [u8]) -> Parsed {
 }
 
 /// A header's value from the text before the blank line. `name` is lowercase.
-priv fn header(head: str, name: str) -> Option<str> {
+pub fn header(head: str, name: str) -> Option<str> {
     for line in std.text.split(head, "\r\n") {
         let pair: Option<std.text.Pair> = try { line.split_once(":")? }
         if pair is .Some(p) && std.text.ascii_lower_str(p.before) == name { return .Some(p.after.trim()) }
@@ -138,7 +141,7 @@ priv fn target(url: str) -> Target fails { HttpError } {
 }
 
 /// Reads a whole response, checking that the body is as long as the server said.
-priv fn response(raw: [u8]) -> Response fails { std.Malformed } {
+pub fn response(raw: [u8]) -> Response fails { std.Malformed } {
     let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
     if end == raw.len() { fail std.Malformed { at: end } }
     let head = std.text.from_utf8_slice(raw[0..end])?

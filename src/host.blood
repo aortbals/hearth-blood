@@ -1,25 +1,34 @@
-/// Runs one plugin on its own thread: polls it, hands it writes and reports what it says.
+/// Runs one plugin on its own thread: reads its devices when asked, hands it writes and reports what
+/// it says. Nothing is read on a timer; an idle Hearth leaves other people's services alone.
 namespace hearth.host
 
-/// Between polls while all is well.
-const POLL_MS: u64 = 30_000
-/// After a write, time for the device's service to catch up before believing a poll again.
+/// The first wait after a failed read. Each one after that is twice as long.
+const RETRY_MS: u64 = 10_000
+/// After a write, time for the device's service to catch up before believing a read again.
 const SETTLE_MS: u64 = 10_000
 /// Writes this close together become one call, so a dragged slider sends its last position.
 const GATHER_MS: u64 = 300
 const MAX_BACKOFF_MS: u64 = 300_000
-/// Failed polls in a row before the accessories show "No Response".
-const PATIENCE: u64 = 4
+/// Failed reads in a row before the accessories show "No Response".
+const PATIENCE: u64 = 3
+/// Failed reads in a row before waiting to be asked again: about five minutes.
+const GIVE_UP: u64 = 6
+const A_DAY: u64 = 86_400_000_000_000
 
-/// Work for a plugin. `number` counts up from 1.
+/// Work for a plugin. With no writes it asks for a fresh look. `number` is that of the last command
+/// with writes, counting up from 1.
 pub struct Command { pub number: u64, pub writes: Vec<hearth.plugin.Write> }
 
 pub struct Report {
     pub plugin: u64
     /// The last command this takes into account.
     pub number: u64
-    /// `None` when the plugin has been failing for a while.
+    /// What there is now, or `None` when this only tells of a failure.
     pub accessories: Option<Vec<hearth.plugin.Accessory>>
+    /// Why the last call failed, or empty.
+    pub problem: str = ""
+    /// The plugin has been failing for a while.
+    pub offline: bool = false
 }
 
 /// Runs until `commands` closes.
@@ -29,15 +38,21 @@ pub fn run(plugin: u64, name: str, commands: std.sync.Channel<Command>, reports:
     let last: Option<Vec<hearth.plugin.Accessory>> = .None
     let failures: u64 = 0
     let number: u64 = 0
-    let wait: u64 = 0
+    // When to read next, or `None` until asked.
+    let due: Option<u64> = .Some(0)
+    // A change was just made, so reading now could bring back the value from before it.
+    let settling = false
     loop {
+        let start = std.sys.Clock.now()
+        let nap = if due is .Some(at) { if at > start { at - start } else { 0 } } else { A_DAY }
         let writes: Vec<hearth.plugin.Write> = []
-        match commands.recv_timeout(wait * 1_000_000) {
+        match commands.recv_timeout(nap) {
             .Ok(c) => {
                 number = c.number
                 merge(mut writes, c.writes)
+                if writes.len() == 0 && settling { continue }
             },
-            .Err(.Timeout) => {},
+            .Err(.Timeout) => if due is .None { continue },
             .Err(.Closed) => break,
         }
         if writes.len() > 0 {
@@ -53,52 +68,68 @@ pub fn run(plugin: u64, name: str, commands: std.sync.Channel<Command>, reports:
                     .Err(_) => break,
                 }
             }
+            let problem = ""
             let result: Option<Vec<hearth.plugin.Accessory>> = try { .Some(hearth.plugin.Plugin.apply(writes)?) } catch {
                 hearth.plugin.Unavailable { why } => {
                     std.sys.Stdio.eprintln("$name: change failed: $why")
+                    problem = "change failed: $why"
                     .None
                 },
             }
             if result is .Some(now) {
                 last = .Some(now.clone())
-                wait = SETTLE_MS
+                due = .Some(std.sys.Clock.now() + SETTLE_MS * 1_000_000)
             } else {
                 // Report the old values again so HomeKit takes back what it showed, then look.
-                wait = 2000
+                due = .Some(std.sys.Clock.now() + 2_000_000_000)
             }
+            settling = true
             if last is .Some(accessories) {
-                let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()) })
+                let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()), problem: move problem, offline: result is .None && failures >= PATIENCE })
                 waker.wake()
             }
             continue
         }
+        settling = false
+        let problem = ""
         let fresh: Option<Vec<hearth.plugin.Accessory>> = try { .Some(hearth.plugin.Plugin.refresh()?) } catch {
             hearth.plugin.Unavailable { why } => {
                 std.sys.Stdio.eprintln("$name: $why")
+                problem = why.clone()
                 .None
             },
         }
         if fresh is .Some(accessories) {
-            if failures > 0 { std.sys.Stdio.eprintln("$name: working again") }
+            if last is .None {
+                for a in accessories { std.sys.Stdio.eprintln("$name: found ${a.name} (${a.model})${if a.reachable { "" } else { ", offline" }}") }
+            } else if failures > 0 {
+                std.sys.Stdio.eprintln("$name: working again")
+            }
             failures = 0
-            wait = POLL_MS
+            due = .None
             last = .Some(accessories.clone())
             let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()) })
             waker.wake()
         } else {
             failures += 1
-            wait = backoff(failures)
-            if failures == PATIENCE {
-                let _ = reports.send(Report { plugin, number, accessories: .None })
-                waker.wake()
-            }
+            // Nothing works until the first answer, so that is worth waiting for.
+            due = if last is .None || failures < GIVE_UP { .Some(std.sys.Clock.now() + backoff(failures) * 1_000_000) } else { .None }
+            let _ = reports.send(Report { plugin, number, accessories: .None, problem: move problem, offline: failures >= PATIENCE })
+            waker.wake()
         }
     }
 }
 
-/// 30 s, 1 min, 2 min, 4 min, then every 5 min.
+/// Reports a plugin that cannot even start.
+pub fn misconfigured(plugin: u64, name: str, why: str, reports: std.sync.Channel<Report>, waker: std.sys.Waker) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name: $why")
+    let _ = reports.send(Report { plugin, number: 0, accessories: .None, problem: why.clone(), offline: true })
+    waker.wake()
+}
+
+/// 10 s, 20 s, 40 s and so on, up to 5 min.
 priv fn backoff(failures: u64) -> u64 {
-    std.num.min(POLL_MS << std.num.min(failures - 1, 8), MAX_BACKOFF_MS)
+    std.num.min(RETRY_MS << std.num.min(failures - 1, 8), MAX_BACKOFF_MS)
 }
 
 /// Adds `more`, keeping only the newest write to each characteristic.
@@ -123,8 +154,8 @@ test "only the newest write to a characteristic is kept" {
 }
 
 test "retries slow down to every five minutes" {
-    assert backoff(1) == 30_000
-    assert backoff(3) == 120_000
-    assert backoff(5) == 300_000
+    assert backoff(1) == 10_000
+    assert backoff(3) == 40_000
+    assert backoff(6) == 300_000
     assert backoff(5000) == 300_000
 }

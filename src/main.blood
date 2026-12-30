@@ -1,52 +1,21 @@
-/// `hearth CONFIG` runs the bridge.
+/// `hearth run` is the bridge; every other command is in `cli.blood`.
 namespace hearth
-
-@derive(std.Json)
-priv struct Config {
-    name: str = "Hearth"
-    port: u16 = 51827
-    /// Where pairings are kept.
-    state: str = "hearth-state.json"
-    ca_file: str = "/etc/ssl/certs/ca-certificates.crt"
-    plugins: Vec<PluginConfig>
-}
-
-@derive(std.Json)
-priv struct PluginConfig { plugin: str, settings: std.json.Value }
-
-priv struct Stop { why: str }
-
-priv fn read_config(path: str) -> Config needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
-    let bytes = std.sys.Fs.read(path) catch { _ => fail Stop { why: "cannot read $path" } }
-    let config = std.json.decode_bytes<Config>(bytes) catch { _ => fail Stop { why: "$path is not a valid configuration" } }
-    let info: Option<std.sys.Stat> = try { std.sys.Fs.stat(path)? }
-    if info is .Some(s) && s.mode % 64 != 0 {
-        std.sys.Stdio.eprintln("warning: other users can read $path, which holds passwords; run: chmod 600 $path")
-    }
-    if config.name.len() == 0 || config.name.len() > 48 { fail Stop { why: "name must be 1 to 48 bytes long" } }
-    if config.plugins.len() == 0 { fail Stop { why: "$path names no plugins" } }
-    for i in 0..config.plugins.len() {
-        let name = config.plugins[i].plugin
-        if !hearth.plugins.exists(name) { fail Stop { why: "there is no plugin called $name" } }
-        for j in 0..i {
-            if config.plugins[j].plugin == name { fail Stop { why: "plugin $name is listed twice" } }
-        }
-    }
-    config
-}
 
 priv fn bridge(path: str)
     needs { hearth.native.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc, std.tasks.Tasks }
-    fails { Stop, std.sys.IoError }
+    fails { hearth.config.Stop, std.sys.IoError }
 {
-    let config = read_config(path)?
-    let state = hearth.state.load(config.state) catch { hearth.state.BadState { why } => fail Stop { why: why.clone() } }
+    let config = hearth.config.load(path)?
+    let state_path = hearth.config.state_path(config, path)
+    let state = hearth.state.load(state_path) catch { hearth.state.BadState { why } => fail hearth.config.Stop { why: why.clone() } }
+    if state.token.len() == 0 {
+        state.token = hearth.hex.encode(std.sys.Random.bytes(32) catch { _ => fail hearth.config.Stop { why: "no random numbers available" } })
+    }
     // Prove the file can be written now, not at the moment of pairing.
-    if !hearth.state.save(config.state, state) { fail Stop { why: "cannot write ${config.state}" } }
+    if !hearth.state.save(state_path, state) { fail hearth.config.Stop { why: "cannot write $state_path" } }
     if !state.identity.paired() {
         std.sys.Stdio.eprintln("not paired yet. In the Home app: Add Accessory, More options, \"${config.name}\", code ${state.identity.code}")
     }
-
     // Threads inherit the blocked signals only if the watcher comes first.
     let poll = std.sys.Poll.open()?
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
@@ -62,21 +31,27 @@ priv fn bridge(path: str)
         names.push(p.plugin.clone())
         settings.push(std.json.encode(p.settings))
     }
-    let hub = hearth.hub.Hub.new(move state, config.name, names.clone(), config.state.clone())
+    let hub = hearth.hub.Hub.new(move state, config.clone(), path.clone(), std.sys.Clock.now())
     let reports: std.sync.Channel<hearth.host.Report> = std.sync.Channel.new<hearth.host.Report>(16)
     let commands: Vec<std.sync.Channel<hearth.host.Command>> = []
     for _ in names { commands.push_linear(std.sync.Channel.new<hearth.host.Command>(16)) }
-    let ca = config.ca_file.clone()
+    let ca = hearth.config.certificates(config)
     scope {
         let task = fork {
-            std.tasks.for_n_unordered(names.len(), names.len(), |i: u64| -> () {
+            std.tasks.for_n_unordered(names.len(), std.num.max(names.len(), 1), |i: u64| -> () {
                 hearth.plugins.run(i, names[i], settings[i], ca, commands[i], reports, waker)
             })
         }
         let serving: Option<()> = try {
-            hearth.server.serve(mut hub, hearth.server.Settings { name: config.name.clone(), port: config.port }, mut poll, signals, commands, reports)?
+            hearth.server.serve(mut hub, hearth.server.Settings { name: config.name.clone(), port: config.port, web_port: config.web_port }, mut poll, signals, commands, reports)?
         }
         if serving is .None { std.sys.Stdio.eprintln("hearth: the network failed; is port ${config.port} already in use?") }
+        if serving is .Some(_) && hub.restart_at is .Some(_) {
+            std.sys.Stdio.eprintln("restarting")
+            hearth.native.restart(path)
+            std.sys.Stdio.eprintln("hearth: could not restart by itself")
+            std.sys.Process.exit(1)
+        }
         // State is already on disk. Leave now rather than wait for a plugin's network call.
         std.sys.Process.exit(if serving is .None { 1 } else { 0 })
         for c in commands { c.close() }
@@ -92,13 +67,25 @@ priv fn bridge(path: str)
 pub fn main()
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc }
 {
-    let .Some(path) = std.sys.Env.arg(0) else {
-        std.sys.Stdio.eprintln("usage: hearth CONFIG")
-        std.sys.Process.exit(2)
-        return
-    }
-    provide { hearth.native.Sys, std.tasks.PoolTasks } { try { bridge(path)? } catch {
-        Stop { why } => {
+    let all: Vec<str> = []
+    while std.sys.Env.arg(all.len()) is .Some(a) { all.push(a.clone()) }
+    let json = all.any { a => a == "--json" }
+    provide { hearth.native.Sys, std.tasks.PoolTasks } { try {
+        let line = hearth.cli.read_line(all)?
+        let path = line.config ?? std.sys.Env.var("HEARTH_CONFIG") ?? hearth.service.default_config()
+        if line.words.len() == 0 || line.words[0] == "help" {
+            std.sys.Stdio.write_out("${hearth.cli.HELP}\n")?
+        } else if line.words[0] == "run" {
+            bridge(path)?
+        } else {
+            hearth.cli.main(line, path)?
+        }
+    } catch {
+        hearth.cli.Failed { why } => {
+            if json { std.sys.Stdio.write_out("{\"error\":${std.json.encode(why)}}\n") catch { _ => {} } } else { std.sys.Stdio.eprintln("hearth: $why") }
+            std.sys.Process.exit(1)
+        },
+        hearth.config.Stop { why } => {
             std.sys.Stdio.eprintln("hearth: $why")
             std.sys.Process.exit(1)
         },

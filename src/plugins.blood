@@ -1,7 +1,12 @@
 /// Every plugin Hearth knows. To add one, write its layer under `src/plugins/` and name it here.
 namespace hearth.plugins
 
-pub fn exists(plugin: str) -> bool { plugin == "comfort" }
+pub fn all() -> Vec<hearth.plugin.About> { [hearth.plugins.comfort.about()] }
+
+pub fn find(name: str) -> Option<hearth.plugin.About> {
+    for a in all() { if a.name == name { return .Some(a.clone()) } }
+    .None
+}
 
 /// Runs `plugin` on the calling thread until `commands` closes.
 pub fn run(index: u64, plugin: str, settings: str, ca_file: str, commands: std.sync.Channel<hearth.host.Command>,
@@ -12,7 +17,7 @@ pub fn run(index: u64, plugin: str, settings: str, ca_file: str, commands: std.s
         if plugin == "comfort" {
             let s = std.json.decode<hearth.plugins.comfort.Settings>(settings) catch {
                 e => {
-                    std.sys.Stdio.eprintln("comfort: its settings need a username and a password")
+                    hearth.host.misconfigured(index, plugin, "its settings need a username and a password", reports, waker)
                     return
                 },
             }

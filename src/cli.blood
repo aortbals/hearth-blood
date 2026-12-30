@@ -1,0 +1,574 @@
+/// The command line. Every command that touches a running Hearth goes through the same requests
+/// the dashboard makes, so whatever one can do, so can the other. Being able to read Hearth's
+/// state file, which holds a token for this, is what gives permission.
+namespace hearth.cli
+
+pub const HELP: str = r"Hearth: a small HomeKit bridge
+
+Setting up
+  hearth install                      install and start at boot (Linux: with sudo)
+  hearth uninstall                    remove it, keeping its configuration
+  hearth run                          run in this terminal instead
+
+Looking and controlling
+  hearth status                       what is running, and any problem
+  hearth devices                      every device and its settings
+  hearth set DEVICE NAME=VALUE...     control a device: hearth set Office mode=heat heat-to=70F
+  hearth activity                     what changed lately, and who changed it
+
+Configuring
+  hearth plugins                      every plugin, and what it needs
+  hearth plugins add NAME [KEY=VALUE...]    asks for what is missing
+  hearth plugins set NAME KEY=VALUE...      change some settings
+  hearth plugins remove NAME
+  hearth settings                     names and ports
+  hearth settings set [name=..] [port=..] [web_port=..]
+  hearth link                         sign a browser in to the dashboard
+  hearth sign-out-all                 sign every browser out
+  hearth pair                         show the HomeKit setup code
+  hearth unpair --yes                 forget every phone
+  hearth restart
+
+Learning
+  hearth docs                         how to write a plugin, for people and agents
+  hearth version
+
+Options
+  --json            answer in JSON; errors too, as an error field
+  --config PATH     use another configuration file (or set HEARTH_CONFIG)
+
+To keep a password out of your shell history, leave it out and Hearth will ask, or write KEY=- and
+pipe it in.
+On Linux most commands need sudo, because only root may read Hearth's files."
+
+const DOING: [str; 4] = ["off", "idle", "heating", "cooling"]
+
+pub struct Failed { pub why: str }
+
+priv struct Call { config: hearth.config.Config, token: str }
+
+/// Splits the options from the words, wherever they stand.
+pub struct Line { pub words: Vec<str>, pub json: bool, pub yes: bool, pub config: Option<str> }
+
+pub fn read_line(all: Vec<str>) -> Line fails { Failed } {
+    let line = Line { words: [], json: false, yes: false, config: .None }
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i] == "--json" { line.json = true }
+        else if all[i] == "--yes" { line.yes = true }
+        else if all[i] == "--config" {
+            i += 1
+            if i >= all.len() { fail Failed { why: "--config needs a path" } }
+            line.config = .Some(all[i].clone())
+        }
+        else if all[i] == "--help" || all[i] == "-h" { line.words = ["help"]; return line }
+        else if std.text.starts_with(all[i], "--") { fail Failed { why: "there is no option ${all[i]}" } }
+        else { line.words.push(all[i].clone()) }
+        i += 1
+    }
+    line
+}
+
+// ---- Asking the running Hearth ---------------------------------------------------------------
+
+priv fn open(path: str) -> Call needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Failed } {
+    let there = std.sys.Fs.exists(path) catch { _ => fail Failed { why: "cannot read $path; try sudo" } }
+    if !there { fail Failed { why: "there is no configuration at $path. Run `hearth install` first, or try sudo" } }
+    let config = hearth.config.load(path) catch { hearth.config.Stop { why } => fail Failed { why: "$why; you may need sudo" } }
+    let token = hearth.state.token(hearth.config.state_path(config, path)) ?? ""
+    if token.len() == 0 { fail Failed { why: "cannot read Hearth's state file. Is it running? You may need sudo" } }
+    Call { config: move config, token: move token }
+}
+
+/// One request. The answer is JSON, or a reason it was refused.
+priv fn ask(c: Call, method: str, path: str, body: str) -> std.json.Value needs { std.sys.Net } fails { Failed } {
+    let raw = exchange(c, "$method $path HTTP/1.1\r\nHost: localhost\r\nX-Hearth: 1\r\nAuthorization: Bearer ${c.token}\r\nContent-Length: ${body.len()}\r\n\r\n$body") catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failed { why: "Hearth is not answering on port ${c.config.web_port}. Is it running?" },
+    }
+    let r = hearth.http.response(raw) catch { std.Malformed { at: _ } => fail Failed { why: "something else is answering on port ${c.config.web_port}" } }
+    let json = std.json.Value.parse(r.body) catch { _ => fail Failed { why: "something else is answering on port ${c.config.web_port}" } }
+    if r.status != 200 { fail Failed { why: str_of(json, "error") } }
+    json
+}
+
+/// How everything is, once the devices have been read afresh or have had ten seconds to answer.
+priv fn look(c: Call) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    let v = ask(c, "GET", "/api/status", "")?
+    while list_of(v, "plugins").any({ p => bool_of(p, "checking") }) && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(200))
+        v = ask(c, "GET", "/api/status?look=0", "")?
+    }
+    v
+}
+
+priv fn exchange(c: Call, request: str) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(c.config.web_port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    let got = std.bytes.Bytes.new()
+    let result: Option<()> = try {
+        std.sys.Net.send(fd, request)?
+        while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
+    }
+    std.sys.Net.close_quiet(move fd)
+    if result is .None && got.len() == 0 { fail std.sys.io_of(std.os.ECONNRESET, "") }
+    got.view_of().to_vec()
+}
+
+// ---- Reading JSON ----------------------------------------------------------------------------
+
+priv fn str_of(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+priv fn bool_of(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}
+priv fn u64_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+priv fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(x) && x is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// A characteristic of a service, by Apple's identifier.
+priv fn value_of(service: std.json.Value, uuid: str) -> Option<f64> {
+    let .Some(values) = service.get_view("values") else { return .None }
+    let .Some(one) = values.get_view(uuid) else { return .None }
+    let .Some(v) = one.get_view("value") else { return .None }
+    if v.as_bool() is .Some(on) { return .Some(if on { 1.0 } else { 0.0 }) }
+    v.as_f64()
+}
+
+// ---- What people call things -----------------------------------------------------------------
+
+/// Settings by name. `mode` and `speed=auto` are handled apart.
+priv fn uuid_of(name: str) -> str {
+    match name {
+        "on" => "25",
+        "active" => "B0",
+        "heat-to" => "12",
+        "cool-to" => "D",
+        "swing" => "B6",
+        "speed" => "29",
+        _ => "",
+    }
+}
+
+priv fn ago(seconds: u64) -> str {
+    if seconds < 60 { "${seconds}s" } else if seconds < 3600 { "${seconds / 60}m" } else if seconds < 86_400 { "${seconds / 3600}h" } else { "${seconds / 86_400}d" }
+}
+
+priv fn degrees(c: f64) -> str { "${tenth(c)}C / ${(c * 1.8 + 32.0).round().to_i64()}F" }
+
+priv fn hundredth(x: f64) -> str {
+    let n = (x * 100.0).round().to_u64()
+    "${n / 100}.${n % 100 / 10}${n % 10}"
+}
+
+priv fn tenth(x: f64) -> str {
+    let n = (x * 10.0).round().to_i64()
+    let size = if n < 0 { -n } else { n }
+    "${if n < 0 { "-" } else { "" }}${size / 10}${if size % 10 == 0 { "" } else { ".${size % 10}" }}"
+}
+
+/// Reads `on`, `21.5`, `70F` or `55%`. Fahrenheit lands on the nearest half degree Celsius.
+priv fn number(text: str) -> Option<f64> {
+    let low = std.text.ascii_lower_str(text)
+    if low == "on" || low == "true" || low == "yes" { return .Some(1.0) }
+    if low == "off" || low == "false" || low == "no" { return .Some(0.0) }
+    let warm = std.text.ends_with(low, "f")
+    let bare = if warm || std.text.ends_with(low, "c") || std.text.ends_with(low, "%") { low[0..low.len() - 1].clone() } else { move low }
+    let x: Option<f64> = try { std.num.parse_f64(bare)? }
+    let .Some(n) = x else { return .None }
+    .Some(if warm { ((n - 32.0) / 1.8 * 2.0).round() / 2.0 } else { n })
+}
+
+/// A changed value, in words.
+priv fn said(n: std.json.Value) -> str {
+    let kind = str_of(n, "type")
+    let v = n.get_view("value")
+    let x = if v is .Some(j) { j.as_f64() ?? (if j.as_bool() ?? false { 1.0 } else { 0.0 }) } else { 0.0 }
+    let modes: Vec<str> = ["auto", "heat", "cool"]
+    if kind == "B2" { return "mode=${modes[std.num.min(x.to_u64(), 2)]}" }
+    if kind == "12" { return "heat-to=${degrees(x)}" }
+    if kind == "D" { return "cool-to=${degrees(x)}" }
+    if kind == "29" { return "speed=${tenth(x)}" }
+    if kind == "B6" { return if x == 0.0 { "swing=off" } else { "swing=on" } }
+    if str_of(n, "service") == "B7" { return if x == 0.0 { "speed=auto" } else { "speed set by hand" } }
+    if x == 0.0 { "off" } else { "on" }
+}
+
+priv fn describe(service: std.json.Value) -> str {
+    let kind = str_of(service, "type")
+    if kind == "BC" {
+        let modes: Vec<str> = ["auto", "heat", "cool"]
+        let on = (value_of(service, "B0") ?? 0.0) != 0.0
+        let out = "room ${degrees(value_of(service, "11") ?? 0.0)}, ${DOING[std.num.min((value_of(service, "B1") ?? 0.0).to_u64(), 3)]}, mode=${if on { modes[std.num.min((value_of(service, "B2") ?? 0.0).to_u64(), 2)].clone() } else { "off" }}"
+        if value_of(service, "12") is .Some(x) { out.push(", heat-to=${tenth(x)}C") }
+        if value_of(service, "D") is .Some(x) { out.push(", cool-to=${tenth(x)}C") }
+        if value_of(service, "B6") is .Some(x) { out.push(", swing=${if x == 0.0 { "off" } else { "on" }}") }
+        return out
+    }
+    if kind == "B7" {
+        return if (value_of(service, "B0") ?? 0.0) == 0.0 { "speed=auto" } else { "speed=${tenth(value_of(service, "29") ?? 0.0)}" }
+    }
+    if value_of(service, "25") is .Some(x) { return "on=${if x == 0.0 { "off" } else { "on" }}" }
+    if value_of(service, "11") is .Some(x) { return degrees(x) }
+    if value_of(service, "10") is .Some(x) { return "humidity ${tenth(x)}%" }
+    ""
+}
+
+/// Turns `mode=heat heat-to=70F` into the writes for `device`.
+priv fn writes(device: std.json.Value, words: Vec<str>) -> str fails { Failed } {
+    let aid = u64_of(device, "aid") ?? 0
+    let name = str_of(device, "name")
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for word in words {
+        let pair: Option<std.text.Pair> = try { word.split_once("=")? }
+        let .Some(p) = pair else { fail Failed { why: "write settings as NAME=VALUE, not $word" } }
+        let key = std.text.ascii_lower_str(p.before)
+        let text = std.text.ascii_lower_str(p.after)
+        let wanted: Vec<(str, f64)> = []
+        if key == "mode" {
+            match text {
+                "off" => wanted.push(("B0", 0.0)),
+                "auto" => { wanted.push(("B0", 1.0)); wanted.push(("B2", 0.0)) },
+                "heat" => { wanted.push(("B0", 1.0)); wanted.push(("B2", 1.0)) },
+                "cool" => { wanted.push(("B0", 1.0)); wanted.push(("B2", 2.0)) },
+                _ => fail Failed { why: "mode is off, heat, cool or auto" },
+            }
+        } else if key == "speed" && text == "auto" {
+            wanted.push(("B0", 0.0))
+        } else {
+            let uuid = uuid_of(key)
+            if uuid.len() == 0 { fail Failed { why: "there is no setting called $key" } }
+            let .Some(x) = number(text) else { fail Failed { why: "$text is not a value for $key" } }
+            wanted.push((move uuid, x))
+        }
+        for one in wanted {
+            let found = false
+            for s in list_of(device, "services") {
+                let .Some(values) = s.get_view("values") else { continue }
+                let .Some(c) = values.get_view(one.0) else { continue }
+                found = true
+                w.begin_object()
+                w.field_u64("aid", aid)
+                w.field_u64("iid", u64_of(c, "iid") ?? 0)
+                w.field_f64("value", one.1)
+                w.end_object()
+            }
+            if !found { fail Failed { why: "$name has no setting called $key" } }
+        }
+    }
+    w.end_array()
+    std.json.Writer.finish(move w)
+}
+
+// ---- Asking the person -----------------------------------------------------------------------
+
+/// One line from standard input. On a terminal it asks, and hides what is typed if `secret`.
+priv fn prompt(label: str, secret: bool) -> str needs { std.sys.Stdio, std.sys.Process, hearth.native.Sys } {
+    let tty = std.sys.Stdio.is_tty(0)
+    if tty { std.sys.Stdio.write_err_bytes("$label: ") catch { _ => {} } }
+    if tty && secret { hearth.native.echo(false) }
+    let got = std.bytes.Bytes.new()
+    loop {
+        // A byte at a time, so a second secret on the same input is left for the next call.
+        let n = std.sys.Stdio.read_in_max(mut got, 1) catch { _ => 0 }
+        if n == 0 || got.view_of()[got.len() - 1] == 10 { break }
+    }
+    if tty && secret {
+        hearth.native.echo(true)
+        std.sys.Stdio.eprintln("")
+    }
+    std.text.from_utf8_lossy(got.view_of()).trim()
+}
+
+/// `KEY=VALUE` words as a JSON object, reading the value of `KEY=-` from standard input.
+priv fn object(words: Vec<str>) -> std.json.Value needs { std.sys.Stdio, std.sys.Process, hearth.native.Sys } fails { Failed } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for word in words {
+        let pair: Option<std.text.Pair> = try { word.split_once("=")? }
+        let .Some(p) = pair else { fail Failed { why: "write settings as KEY=VALUE, not $word" } }
+        w.field_str(p.before, if p.after == "-" { prompt(p.before, true) } else { p.after.clone() })
+    }
+    w.end_object()
+    std.json.Value.parse(std.json.Writer.finish(move w)) catch { _ => fail Failed { why: "those settings cannot be read" } }
+}
+
+// ---- Commands --------------------------------------------------------------------------------
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }
+
+/// Waits for Hearth to come back after a change that restarts it.
+priv fn settle(c: Call, answer: std.json.Value) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    if !bool_of(answer, "restarting") { return }
+    std.sys.Clock.sleep(std.time.millis(1500))
+    let _ = await_up(c, 40)?
+}
+
+priv fn await_up(c: Call, tries: u64) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    for _ in 0..tries {
+        let up: Option<std.json.Value> = try { ask(c, "GET", "/api/settings", "")? }
+        if up is .Some(v) { return v.clone() }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    fail Failed { why: "Hearth has not come back; look at its log" }
+}
+
+priv fn device_named(status: std.json.Value, name: str) -> std.json.Value fails { Failed } {
+    for p in list_of(status, "plugins") {
+        for a in list_of(p, "accessories") {
+            if std.text.ascii_lower_str(str_of(a, "name")) == std.text.ascii_lower_str(name) { return a.clone() }
+        }
+    }
+    fail Failed { why: "there is no device called $name; see `hearth devices`" }
+}
+
+priv fn plugin_named(settings: std.json.Value, name: str) -> std.json.Value fails { Failed } {
+    for p in list_of(settings, "plugins") { if str_of(p, "name") == name { return p.clone() } }
+    fail Failed { why: "there is no plugin called $name; see `hearth plugins`" }
+}
+
+/// Installs, waits for Hearth to start, and says what to do next.
+priv fn install(line: Line) needs { hearth.native.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Failed } {
+    hearth.service.install() catch { hearth.service.Failed { why } => fail Failed { why: why.clone() } }
+    let path = hearth.service.default_config()
+    for _ in 0..60 {
+        std.sys.Clock.sleep(std.time.millis(250))
+        let up: Option<std.json.Value> = try { ask(open(path)?, "GET", "/api/settings", "")? }
+        let .Some(v) = up else { continue }
+        if line.json {
+            say(v.encode())
+            return
+        }
+        let sudo = if hearth.native.is_mac() { "" } else { "sudo " }
+        say("Hearth ${str_of(v, "version")} is running and will start with this machine.\n")
+        if (u64_of(v, "browsers") ?? 0) == 0 {
+            let link = ask(open(path)?, "POST", "/api/link", "")?
+            say("Open the dashboard with this link. It works once, for the next ${u64_of(link, "minutes") ?? 0} minutes:\n\n  ${str_of(link, "url")}\n")
+            say("For another browser, or if it runs out, run `${sudo}hearth link`.")
+        } else {
+            say("Dashboard: http://${str_of(v, "address")}:${u64_of(v, "web_port") ?? 0}")
+        }
+        return
+    }
+    fail Failed { why: "Hearth was installed but is not answering. Look at its log: ${hearth.service.log_command()}" }
+}
+
+/// Runs one command. `run` and `help` are handled by the caller.
+pub fn main(line: Line, path: str)
+    needs { hearth.native.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Failed }
+{
+    let w = line.words
+    let first = w[0].clone()
+    let second = if w.len() > 1 { w[1].clone() } else { "" }
+    let third = if w.len() > 2 { w[2].clone() } else { "" }
+    if first == "version" {
+        say(if line.json { "{\"version\":\"${hearth.dashboard.VERSION}\"}" } else { "hearth ${hearth.dashboard.VERSION}" })
+        return
+    }
+    if first == "docs" {
+        say(hearth.ui.GUIDE)
+        return
+    }
+    if first == "install" { return install(line)? }
+    if first == "uninstall" {
+        let kept = hearth.service.uninstall() catch { hearth.service.Failed { why } => fail Failed { why: why.clone() } }
+        say(if line.json { "{\"kept\":${std.json.encode(kept)}}" } else { "Hearth is removed. Its configuration and pairing are still in $kept." })
+        return
+    }
+    let known: Vec<str> = ["status", "devices", "set", "activity", "plugins", "settings", "link", "sign-out-all", "pair", "unpair", "restart"]
+    if !(known.any { k => k == first }) { fail Failed { why: "there is no command called $first; see `hearth help`" } }
+
+    let c = open(path)?
+    if first == "status" || first == "devices" {
+        let v = look(c)?
+        if line.json {
+            say(v.encode())
+        } else if first == "status" {
+            show_status(c, v)?
+        } else {
+            for p in list_of(v, "plugins") {
+                for a in list_of(p, "accessories") {
+                    say("${str_of(a, "name")} (${str_of(a, "model")})${if bool_of(a, "reachable") { "" } else { " NOT RESPONDING" }}")
+                    for s in list_of(a, "services") { say("  ${describe(s)}") }
+                }
+            }
+        }
+        return
+    }
+    if first == "set" {
+        if w.len() < 3 { fail Failed { why: "usage: hearth set DEVICE NAME=VALUE..." } }
+        let device = device_named(ask(c, "GET", "/api/status?look=0", "")?, second)?
+        let _ = ask(c, "POST", "/api/write", writes(device, w[2..].to_vec())?)?
+        let after = device_named(ask(c, "GET", "/api/status?look=0", "")?, second)?
+        if line.json {
+            say(after.encode())
+        } else {
+            for s in list_of(after, "services") { say("$second: ${describe(s)}") }
+        }
+        return
+    }
+    if first == "activity" {
+        let v = ask(c, "GET", "/api/activity", "")?
+        let notes = list_of(v, "activity")
+        if line.json {
+            say(v.encode())
+            return
+        }
+        for n in notes {
+            let by = str_of(n, "by")
+            say("${ago(u64_of(n, "age") ?? 0)} ago  ${if by.len() > 0 { "${str_of(n, "device")}: ${said(n)} (${by})" } else { str_of(n, "text") }}")
+        }
+        if notes.len() == 0 { say("Nothing yet.") }
+        return
+    }
+    if first == "plugins" {
+        if second == "" {
+            let v = ask(c, "GET", "/api/settings", "")?
+            if line.json {
+                say(v.encode())
+                return
+            }
+            for p in list_of(v, "plugins") {
+                say("${str_of(p, "name")}: ${str_of(p, "title")}${if bool_of(p, "added") { " (added)" } else { "" }}\n  ${str_of(p, "summary")}")
+                for f in list_of(p, "fields") {
+                    let shown = if bool_of(f, "secret") { if bool_of(f, "set") { "(set)" } else { "(not set)" } } else { str_of(f, "value") }
+                    say("  ${str_of(f, "key")}=$shown  ${str_of(f, "label")}. ${str_of(f, "help")}")
+                }
+                for n in list_of(p, "notes") { say("  - ${n.as_str() ?? ""}") }
+            }
+            return
+        }
+        if third == "" { fail Failed { why: "usage: hearth plugins $second NAME" } }
+        let plugin = plugin_named(ask(c, "GET", "/api/settings", "")?, third)?
+        let answer: std.json.Value = .Null
+        if second == "remove" {
+            answer = ask(c, "DELETE", "/api/plugins/$third", "")?
+        } else if second == "add" || second == "set" {
+            let given = object(w[3..].to_vec())?
+            let body = std.json.Writer.new()
+            body.begin_object()
+            for f in list_of(plugin, "fields") {
+                let key = str_of(f, "key")
+                let value = str_of(given, key)
+                if value.len() == 0 && !bool_of(f, "secret") { value = str_of(f, "value") }
+                let missing = value.len() == 0 && bool_of(f, "required") && !bool_of(f, "set")
+                if missing && std.sys.Stdio.is_tty(0) { value = prompt(str_of(f, "label"), bool_of(f, "secret")) }
+                body.field_str(key, value)
+            }
+            body.end_object()
+            if given is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    if !(list_of(plugin, "fields").any { f => str_of(f, "key") == k }) { fail Failed { why: "$third has no setting called $k" } }
+                }
+            }
+            answer = ask(c, "PUT", "/api/plugins/$third", std.json.Writer.finish(move body))?
+        } else {
+            fail Failed { why: "there is no command called plugins $second" }
+        }
+        settle(c, answer)?
+        say(if line.json { "{\"ok\":true}" } else { "Saved. Hearth has restarted; see `hearth status`." })
+        return
+    }
+    if first == "settings" {
+        let v = ask(c, "GET", "/api/settings", "")?
+        if second == "set" {
+            let given = object(w[2..].to_vec())?
+            let body = std.json.Writer.new()
+            body.begin_object()
+            let name = str_of(given, "name")
+            body.field_str("name", if name.len() > 0 { name } else { str_of(v, "name") })
+            let web = c.config.web_port
+            for key in ["port", "web_port"] {
+                let text = str_of(given, key)
+                let n: u64 = u64_of(v, key) ?? 0
+                if text.len() > 0 { n = std.text.parse_u64(text) catch { _ => fail Failed { why: "$key must be a number" } } }
+                if key == "web_port" && n < 65_536 { web = n.to_u16() }
+                body.field_u64(key, n)
+            }
+            body.end_object()
+            if given is .Object { keys, .. } {
+                for i in 0..keys.len() { if keys[i] != "name" && keys[i] != "port" && keys[i] != "web_port" { fail Failed { why: "there is no setting called ${keys[i]}" } } }
+            }
+            let answer = ask(c, "PUT", "/api/settings", std.json.Writer.finish(move body))?
+            c.config.web_port = web
+            settle(c, answer)?
+            say(if line.json { "{\"ok\":true}" } else { "Saved. Hearth has restarted." })
+            return
+        }
+        if second != "" { fail Failed { why: "there is no command called settings $second" } }
+        if line.json {
+            say(v.encode())
+            return
+        }
+        say("name=${str_of(v, "name")}\nport=${u64_of(v, "port") ?? 0}  HomeKit\nweb_port=${u64_of(v, "web_port") ?? 0}  dashboard\n\nVersion:       ${str_of(v, "version")}\nConfiguration: ${str_of(v, "config_file")}\nPairing:       ${str_of(v, "state_file")}")
+        return
+    }
+    if first == "pair" {
+        let v = ask(c, "GET", "/api/settings", "")?
+        if line.json {
+            say("{\"code\":${std.json.encode(str_of(v, "code"))},\"name\":${std.json.encode(str_of(v, "name"))},\"paired\":${bool_of(v, "paired")}}")
+        } else if bool_of(v, "paired") {
+            say("Hearth is already paired. To let someone else in, share your home with them in the Home app.\nTo start over: `hearth unpair --yes`.")
+        } else {
+            say("In the Home app on an iPhone on this network: Add Accessory, More options, ${str_of(v, "name")}.\nSetup code: ${str_of(v, "code")}")
+        }
+        return
+    }
+    let answer: std.json.Value = .Null
+    if first == "unpair" {
+        if !line.yes { fail Failed { why: "this forgets every phone, and Home forgets the rooms and automations. To go ahead: hearth unpair --yes" } }
+        answer = ask(c, "POST", "/api/unpair", "")?
+    } else if first == "link" {
+        answer = ask(c, "POST", "/api/link", "")?
+        say(if line.json { answer.encode() } else { "Open this in the browser you want to sign in. It works once, for the next ${u64_of(answer, "minutes") ?? 0} minutes.\n\n${str_of(answer, "url")}" })
+        return
+    } else if first == "sign-out-all" {
+        answer = ask(c, "POST", "/api/sign-out-all", "")?
+    } else {
+        answer = ask(c, "POST", "/api/restart", "")?
+    }
+    settle(c, answer)?
+    say(if line.json { "{\"ok\":true}" } else { "Done." })
+}
+
+priv fn show_status(c: Call, v: std.json.Value) needs { std.sys.Net, std.sys.Stdio } fails { Failed } {
+    let s = ask(c, "GET", "/api/settings", "")?
+    say("${str_of(v, "name")}, running for ${ago(u64_of(v, "uptime") ?? 0)}")
+    let cpu = if v.get_view("cpu") is .Some(x) && x.as_f64() is .Some(n) { ", ${hundredth(n)}% CPU" } else { "" }
+    say("Using:     ${tenth((u64_of(v, "memory") ?? 0).to_f64() / 1048576.0)} MB of memory$cpu")
+    say("Dashboard: http://${str_of(s, "address")}:${u64_of(s, "web_port") ?? 0}, ${u64_of(s, "browsers") ?? 0} signed in; see `hearth link`")
+    say("HomeKit:   ${if !bool_of(v, "open") { "waiting for its devices first" } else if !bool_of(v, "paired") { "not paired; see `hearth pair`" } else { "paired, ${u64_of(v, "phones") ?? 0} connected" }}")
+    if list_of(v, "plugins").len() == 0 { say("Plugins:   none; see `hearth plugins`") }
+    for p in list_of(v, "plugins") {
+        let problem = str_of(p, "problem")
+        let state = if problem.len() > 0 { "PROBLEM: $problem" } else if u64_of(p, "age") is .Some(age) { "ok, answered ${ago(age)} ago" } else { "starting" }
+        say("Plugin:    ${str_of(p, "name")}, $state, ${list_of(p, "accessories").len()} devices")
+    }
+}
+
+test "values are read the way people write them" {
+    assert number("70F") == .Some(21.0)
+    assert number("72f") == .Some(22.0)
+    assert number("21.5") == .Some(21.5)
+    assert number("on") == .Some(1.0)
+    assert number("55%") == .Some(55.0)
+    assert number("warm") is .None
+    assert tenth(21.5) == "21.5" && tenth(-0.5) == "-0.5" && tenth(20.0) == "20"
+}
+
+test "options may stand anywhere" {
+    let line = read_line(["--json", "set", "Office", "--config", "/x", "mode=heat"])?
+    assert line.json && !line.yes && line.config == .Some("/x")
+    assert line.words == ["set", "Office", "mode=heat"]
+    assert (try read_line(["--nope"])).is_err()
+}

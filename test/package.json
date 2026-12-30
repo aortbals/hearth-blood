@@ -2,6 +2,7 @@
   "name": "hearth-end-to-end",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node end_to_end.mjs" },
+  "scripts": { "test": "node end_to_end.mjs",
+    "demo": "DEMO=1 node end_to_end.mjs" },
   "devDependencies": { "hap-controller": "^0.10.2" }
 }

@@ -38,7 +38,8 @@ test "a failing plugin's accessories stay but cannot be used, then return" {
     d.offline(0)
     let id = Id { aid: 2, iid: ON }
     assert d.read(id) == std.Result.Err(UNREACHABLE)
-    assert d.write(id, std.json.Value.Bool { value: true }) is .Refused { status } && status == UNREACHABLE
+    // It may be back, so a change still goes to the plugin to try.
+    assert d.write(id, std.json.Value.Bool { value: true }) is .Pass { plugin: _, write: _ }
     assert d.document(false) == shape
     assert d.update(0, [lamp("a", false)]) == [id]
     assert d.read(id) is .Ok(_)

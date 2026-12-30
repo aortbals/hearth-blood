@@ -1,0 +1,117 @@
+namespace hearth.ui
+
+/// How to write a plugin, for people and agents: `hearth docs` prints it.
+pub const GUIDE: str = r##"# Writing a Hearth plugin
+
+Hearth is a HomeKit bridge written in Blood (https://blood-lang.org), a young language that
+changes often. Use the version the Dockerfile names; `blood guide` explains the language and
+`blood show NAME` shows any definition.
+
+## The job
+
+A plugin answers two questions about one kind of device or service:
+
+    pub service Plugin {
+        fn refresh() -> Vec<Accessory> fails { Unavailable }
+        fn apply(writes: Vec<Write>) -> Vec<Accessory> fails { Unavailable }
+    }
+
+- `refresh` returns every accessory with its current values. Hearth calls it when it starts, when someone
+  looks at the devices, and just after a change. It is not called on a timer.
+- `apply` carries out changes, at most one per characteristic, already checked against their
+  ranges. It returns every accessory as it should now stand, without waiting for the device to
+  confirm.
+
+Hearth does the rest: HomeKit identifiers, pairing, encryption, events, retries, merging
+a dragged slider into one change, the dashboard and the command line. Do not rebuild any of that.
+
+## Steps
+
+1. Read `src/plugin.blood` (the API), `src/plugins/comfort/comfort.blood` (a full plugin) and
+   `src/plugins/comfort/comfort_tests.blood` (its tests against a pretend cloud).
+2. Learn how the device is controlled. Prefer official documentation; otherwise read existing
+   open source projects, and credit them in the plugin's README. Never guess at an endpoint.
+3. Make a folder `src/plugins/NAME/` and write `NAME.blood` in it:
+   - `pub fn about() -> hearth.plugin.About`: the title, a one-line summary and the settings to ask
+     for. The dashboard's form and `hearth plugins add NAME` are made from it. Mark passwords and
+     keys `secret: true`. Put what a user should know in `notes`; it appears on the plugin's page.
+   - `@derive(std.Json) pub struct Settings` with the same keys, all `str`.
+   - `pub layer NAME(move settings: Settings): hearth.plugin.Plugin needs { hearth.http.Http }`.
+4. In `src/plugins.blood`, add `about()` to `all()` and a branch to `run()`.
+5. Write tests with a pretend `Http`. Cover reading, each change, a refused change, an expired
+   login and a damaged answer.
+6. Run `blood check`, `blood test`, then `blood build -o hearth`.
+7. Try it without touching an installed Hearth: `./hearth run --config /tmp/try/config.json`, then
+   `HEARTH_CONFIG=/tmp/try/config.json ./hearth plugins add NAME`, `./hearth status --json` and
+   `./hearth devices`. Create the folder first, and set other ports if Hearth already runs here.
+
+## A whole plugin
+
+    namespace hearth.plugins.lamp
+
+    pub fn about() -> hearth.plugin.About {
+        hearth.plugin.About {
+            name: "lamp", title: "Lamp", summary: "A lamp with a web API."
+            fields: [hearth.plugin.Field { key: "url", label: "Address", help: "Starts with https://" }]
+            notes: []
+        }
+    }
+
+    @derive(std.Json)
+    pub struct Settings { pub url: str }
+
+    pub layer Lamp(move settings: Settings): hearth.plugin.Plugin needs { hearth.http.Http } {
+        fn refresh() -> Vec<hearth.plugin.Accessory> fails { hearth.plugin.Unavailable } {
+            [show(ask(settings.url, "GET", "")? == "on")]
+        }
+        fn apply(writes: Vec<hearth.plugin.Write>) -> Vec<hearth.plugin.Accessory> fails { hearth.plugin.Unavailable } {
+            let on = writes[0].value.number() != 0.0
+            let _ = ask(settings.url, "PUT", if on { "on" } else { "off" })?
+            [show(on)]
+        }
+    }
+
+    priv fn ask(url: str, method: str, body: str) -> str needs { hearth.http.Http } fails { hearth.plugin.Unavailable } {
+        let r = hearth.http.Request { method: method.clone(), url: url.clone(), headers: [], body: body.clone() }
+        let answer = hearth.http.Http.send(r) catch { hearth.http.HttpError { why } => fail hearth.plugin.Unavailable { why: why.clone() } }
+        answer.body
+    }
+
+    priv fn show(on: bool) -> hearth.plugin.Accessory {
+        hearth.plugin.Accessory {
+            id: "lamp", name: "Lamp", manufacturer: "Me", model: "Lamp", serial: "1"
+            services: [hearth.plugin.Service { slot: 1, kind: .Switch, characteristics: [hearth.plugin.Characteristic.bool(.On, on)] }]
+        }
+    }
+
+## Rules
+
+- When in doubt, fail with `Unavailable`. An accessory left out of an answer is removed from Apple
+  Home, with its room and automations. A device that is known but offline has `reachable: false`.
+- `why` in `Unavailable` is shown on the dashboard and in the log. Say what a person can do about
+  it. Never put a password, a token or a full response in it.
+- An accessory's `id` and a service's `slot` are for good. Use a serial number, not a name or a
+  position in a list.
+- Make few requests. Keep a session instead of signing in on every call, and wait after a refused
+  login: many services lock accounts out.
+- Ask only for what is needed: `hearth.http.Http` for HTTPS, `std.sys.Clock` for time. A plugin
+  that needs the file system or sockets is probably doing the host's job.
+- `Http` speaks HTTPS and checks certificates. A device on the local network that only speaks plain
+  HTTP needs a new, separate service beside `Http`; do not weaken this one.
+- A device type Apple defines that is not in `src/plugin.blood` yet needs a new `ServiceKind` or
+  `Kind`. Take identifiers, formats and ranges from Apple's HomeKit Accessory Protocol. Give each
+  `Kind` the next unused `number`; never change an old one.
+
+## Blood, in brief
+
+- There are no imports: write full names such as `hearth.plugin.Accessory`.
+- In a signature, `needs { .. }` comes before `fails { .. }`.
+- Keep state in `std.sync.Shared.new_mutex` and reach it with `with_mutex`, as `comfort.blood` does.
+- `try { .. } catch { Type { field } => .. }` handles a failure; `?` passes it on.
+
+## Before calling it done
+
+- `blood check` and `blood test` pass, and `blood lint` has nothing new to say.
+- No real account, address, serial number or key is in the code, the tests or the history.
+- `src/plugins/NAME/README.md` covers setup, what appears in Apple Home, limits, common problems
+  and credits. The main README only gets a row in its plugin table."##

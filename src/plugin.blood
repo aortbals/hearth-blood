@@ -18,6 +18,27 @@ pub service Plugin {
     fn apply(writes: Vec<Write>) -> Vec<Accessory> fails { Unavailable }
 }
 
+/// What the dashboard shows about a plugin and asks for when it is added. Every setting reaches
+/// the plugin as text, under its key.
+pub struct About {
+    /// Its name in the configuration file.
+    pub name: str
+    pub title: str
+    pub summary: str
+    pub fields: Vec<Field>
+    /// What someone using it should know, shown on its page. A sentence or two each.
+    pub notes: Vec<str>
+}
+
+pub struct Field {
+    pub key: str
+    pub label: str
+    pub help: str = ""
+    /// Never shown again once saved.
+    pub secret: bool = false
+    pub required: bool = true
+}
+
 /// The device or its service cannot be used now. `why` goes to the log, so keep secrets out of it.
 pub struct Unavailable { pub why: str }
 

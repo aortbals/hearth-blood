@@ -89,6 +89,7 @@ The easiest way to write one is with a coding agent. There's a prompt to copy in
 | `src/host.blood` | Runs a plugin: reading when asked, retries, merging writes |
 | `src/database.blood` | Accessories, identifiers and values |
 | `src/hub.blood` | HomeKit's requests and events |
+| `src/journal.blood` | The activity log on disk: compressing it and keeping it under 100 MB |
 | `src/pairing.blood`, `srp.blood`, `session.blood`, `tlv.blood` | Pairing and encryption |
 | `src/server.blood`, `mdns.blood` | The event loop and Bonjour |
 | `src/qr.blood` | The QR code for pairing |

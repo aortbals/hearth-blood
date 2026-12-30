@@ -7,7 +7,7 @@
 /// Plugin passwords and other secrets go in and never come out.
 namespace hearth.dashboard
 
-pub const VERSION: str = "0.1.7"
+pub const VERSION: str = "0.1.8"
 const SECOND: u64 = 1_000_000_000
 const JSON: str = "application/json"
 const MAX_SESSIONS: u64 = 16
@@ -181,12 +181,13 @@ priv fn status(h: hearth.hub.Hub, now: u64) -> str needs { hearth.native.Sys } {
     std.json.Writer.finish(move w)
 }
 
-/// Everything still remembered, oldest first.
+/// What Hearth holds in memory, oldest first. The log on disk goes back further.
 priv fn activity(h: hearth.hub.Hub, now: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("activity")
     write_notes(h, 0, now, mut w)
+    w.field_str("folder", hearth.journal.folder(h.state_path))
     w.end_object()
     std.json.Writer.finish(move w)
 }
@@ -196,7 +197,7 @@ priv fn write_notes(h: hearth.hub.Hub, from: u64, now: u64, mut w: std.json.Writ
     for i in from..h.notes.len() {
         let n = h.notes[i]
         w.begin_object()
-        w.field_u64("age", (now - n.at) / SECOND)
+        w.field_u64("age", std.num.max(now.to_i64() - n.at, 0).to_u64() / SECOND)
         w.field_str("text", n.text)
         w.field_bool("bad", n.bad)
         if n.change is .Some(c) {

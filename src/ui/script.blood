@@ -131,17 +131,19 @@ const note = (bad, text, button) => h('div', { class: 'note' + (bad ? ' bad' : '
 const go = (to, text, cls = 'btn') => h('a', { class: cls, href: '#/' + to }, text)
 const homekit = () => !status.open ? 'Waiting' : !status.paired ? 'Not paired' : status.phones ? status.phones + ' connected' : 'Paired'
 const said = n => { const f = FACTS.find(f => f[0] === n.type); return n.type ? [h('b', {}, n.device), ' ', f ? f[1] + ' ' + f[2](n.value).toLowerCase() : 'Changed'] : n.text[0].toUpperCase() + n.text.slice(1) }
-const log = (notes, cls = '') => h('ol', { class: 'log ' + cls }, notes.map(n => h('li', { class: n.bad ? 'bad' : '' }, h('time', {}, clock(n.age)), h('span', {}, said(n)), h('span', { class: 'by' }, n.by ?? 'Hearth'))))
+// Only the full list has days as headings.
+const when = age => { const at = new Date(Date.now() - age * 1000); return at.toDateString() === new Date().toDateString() ? clock(age) : at.toLocaleDateString([], { month: 'short', day: 'numeric' }) }
+const log = (notes, cls = '') => h('ol', { class: 'log ' + cls }, notes.map(n => h('li', { class: n.bad ? 'bad' : '' }, h('time', {}, cls ? clock(n.age) : when(n.age)), h('span', {}, said(n)), h('span', { class: 'by' }, n.by ?? 'Hearth'))))
 const NONE = 'Changes made through Hearth, and any problems, show up here.'
 const recent = () => panel('Recent activity', {}, status.notes.length ? [log(status.notes.slice(-8).reverse()), h('div', {}, go('activity', 'See all'))] : h('p', { class: 'soft small' }, NONE))
 let only = 'all'
 async function activity() {
-  const all = (await api('GET', 'activity')).activity.reverse(), list = all.filter(n => only === 'all' || (only === 'changes' ? n.type : n.bad)), days = new Map()
+  const got = await api('GET', 'activity'), all = got.activity.reverse(), list = all.filter(n => only === 'all' || (only === 'changes' ? n.type : n.bad)), days = new Map()
   for (const n of list) { const day = new Date(Date.now() - n.age * 1000).toDateString(); days.set(day, [...days.get(day) ?? [], n]) }
   const name = day => day === new Date().toDateString() ? 'Today' : new Date(day).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })
   return [h('div', { class: 'row' }, head('Activity'), segment('only', 'Show', [['all', 'All'], ['changes', 'Changes'], ['problems', 'Problems']], only, v => { only = v; draw() })),
     h('div', { class: 'stack' }, [...days].map(([day, notes]) => panel(name(day), { sub: notes.length + (notes.length === 1 ? ' entry' : ' entries') }, log(notes, 'full'))), !list.length && panel('Nothing here', {}, h('p', { class: 'soft' }, all.length ? 'There are no ' + only + ' to show.' : NONE)),
-      h('p', { class: 'soft small' }, 'Hearth remembers the last 500 entries, until it restarts.'))]
+      h('p', { class: 'soft small' }, 'This page shows up to 500 entries. Older ones are in ' + got.folder + '.'))]
 }
 function running(all) {
   const gone = all.filter(a => !a.reachable).length

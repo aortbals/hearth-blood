@@ -32,6 +32,8 @@ priv fn bridge(path: str)
         settings.push(std.json.encode(p.settings))
     }
     let hub = hearth.hub.Hub.new(move state, config.clone(), path.clone(), std.sys.Clock.now())
+    let journal = hearth.journal.open(hearth.journal.folder(state_path))
+    hub.recall(journal.recent(hearth.hub.MAX_NOTES), std.sys.Clock.wall(), std.sys.Clock.now())
     let reports: std.sync.Channel<hearth.host.Report> = std.sync.Channel.new<hearth.host.Report>(16)
     let commands: Vec<std.sync.Channel<hearth.host.Command>> = []
     for _ in names { commands.push_linear(std.sync.Channel.new<hearth.host.Command>(16)) }
@@ -43,7 +45,7 @@ priv fn bridge(path: str)
             })
         }
         let serving: Option<()> = try {
-            hearth.server.serve(mut hub, hearth.server.Settings { name: config.name.clone(), port: config.port, web_port: config.web_port }, mut poll, signals, commands, reports)?
+            hearth.server.serve(mut hub, mut journal, hearth.server.Settings { name: config.name.clone(), port: config.port, web_port: config.web_port }, mut poll, signals, commands, reports)?
         }
         if serving is .None { std.sys.Stdio.eprintln("hearth: the network failed; is port ${config.port} already in use?") }
         if serving is .Some(_) && hub.restart_at is .Some(_) {

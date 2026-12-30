@@ -5,7 +5,8 @@ namespace hearth.hub
 const JSON: str = "application/hap+json"
 const TLV: str = "application/pairing+tlv8"
 const MAX_INPUT: u64 = 80_000
-const MAX_NOTES: u64 = 500
+/// How many lines of activity are kept in memory.
+pub const MAX_NOTES: u64 = 500
 /// How often Hearth's own processor time is measured.
 const MEASURE: u64 = 60_000_000_000
 /// The least time between looks at a plugin's devices, however often anyone asks.
@@ -66,6 +67,8 @@ pub struct Hub {
     /// Set when Hearth should restart: once everyone has their answer, or at this time at the latest.
     pub restart_at: Option<u64>
     pub notes: Vec<Note>
+    /// Lines of activity not yet in the log on disk.
+    pub unsaved: Vec<Note>
     /// Processor time as a percentage of one core, over the last full minute.
     pub load: Option<f64>
     priv cpu: u64
@@ -97,7 +100,9 @@ pub struct Health {
 pub struct Link { pub hash: str, pub until: u64 }
 
 /// A line of recent activity: `text`, or a value that changed.
-pub struct Note { pub at: u64, pub text: str, pub bad: bool, pub change: Option<Change> }
+///
+/// `at` is on the monotonic clock, and below zero for what happened before that began.
+pub struct Note { pub at: i64, pub text: str, pub bad: bool, pub change: Option<Change> }
 
 pub struct Change { pub id: hearth.database.Id, pub by: str, pub device: str, pub service: str, pub kind: str, pub value: hearth.plugin.Value }
 
@@ -112,7 +117,7 @@ pub fn Hub.new(move state: hearth.state.State, move config: hearth.config.Config
     Hub {
         state: move state, database: move database, conns: [], outbound: [], announce: true
         health: move health, state_path: hearth.config.state_path(config, config_path), config: move config, config_path: move config_path
-        links: [], restart_at: .None, notes: [], load: .None, cpu: 0, measure_at: 0, started: now, open: false
+        links: [], restart_at: .None, notes: [], unsaved: [], load: .None, cpu: 0, measure_at: 0, started: now, open: false
         setup: hearth.pairing.Setup.new()
     }
 }
@@ -265,30 +270,106 @@ priv fn Hub.show(mut h: Hub, i: u64, r: hearth.http.Incoming, now: u64)
 /// Restarts in a moment, once answers are sent and pending changes are on their way.
 pub fn Hub.restart(mut h: Hub, now: u64) { h.restart_at = .Some(now + 1_000_000_000) }
 
-/// Adds a line to the log and to the dashboard's recent activity.
+/// Adds a line to the system's log and to the activity.
 pub fn Hub.note(mut h: Hub, line: str, bad: bool, now: u64) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
     h.remember(line, bad, now)
 }
 
-/// Adds a line to the dashboard's recent activity alone.
+/// Adds a line to the activity alone.
 pub fn Hub.remember(mut h: Hub, line: str, bad: bool, now: u64) {
-    if h.notes.len() >= MAX_NOTES { let _ = h.notes.try_remove(0) }
-    h.notes.push(Note { at: now, text: line.clone(), bad, change: .None })
+    let n = Note { at: now.to_i64(), text: line.clone(), bad, change: .None }
+    h.unsaved.push(n.clone())
+    h.show_note(move n)
 }
 
-/// Adds a changed value to the recent activity. A run of changes to the same thing is one line.
-pub fn Hub.changed(mut h: Hub, id: hearth.database.Id, value: hearth.plugin.Value, by: str, now: u64) {
-    let .Some(label) = h.database.label(id) else { return }
-    if h.notes.len() > 0 {
+/// Shows a line of activity. A run of changes to the same thing is one line, though the log on disk
+/// has them all.
+pub fn Hub.show_note(mut h: Hub, move n: Note) {
+    if h.notes.len() > 0 && n.change is .Some(new) {
         let last = h.notes.len() - 1
-        if h.notes[last].change is .Some(c) && c.id == id && c.by == by && now < h.notes[last].at + SAME_CHANGE {
+        if h.notes[last].change is .Some(c) && c.id == new.id && c.by == new.by && n.at < h.notes[last].at + SAME_CHANGE.to_i64() {
             let _ = h.notes.try_remove(last)
         }
     }
-    h.remember("", false, now)
-    let last = h.notes.len() - 1
-    h.notes[last].change = .Some(Change { id, by: by.clone(), device: label.device.clone(), service: label.service.clone(), kind: label.kind.clone(), value: value.clone() })
+    if h.notes.len() >= MAX_NOTES { let _ = h.notes.try_remove(0) }
+    h.notes.push(move n)
+}
+
+/// Adds a changed value to the activity.
+pub fn Hub.changed(mut h: Hub, id: hearth.database.Id, value: hearth.plugin.Value, by: str, now: u64) {
+    let .Some(label) = h.database.label(id) else { return }
+    let change = Change { id, by: by.clone(), device: label.device.clone(), service: label.service.clone(), kind: label.kind.clone(), value: value.clone() }
+    let n = Note { at: now.to_i64(), text: "", bad: false, change: .Some(move change) }
+    h.unsaved.push(n.clone())
+    h.show_note(move n)
+}
+
+/// Shows the activity from before a restart. `wall` is the time of day at `now`.
+pub fn Hub.recall(mut h: Hub, lines: Vec<str>, wall: std.time.Timestamp, now: u64) {
+    for line in lines {
+        if read_note(line, wall, now) is .Some(n) { h.show_note(n.clone()) }
+    }
+}
+
+/// Takes the activity that is not on disk yet, as lines for the log.
+pub fn Hub.take_unsaved(mut h: Hub, wall: std.time.Timestamp, now: u64) -> str {
+    let out = ""
+    for n in h.unsaved { out = "$out${note_line(n, wall, now)}\n" }
+    h.unsaved = []
+    out
+}
+
+priv fn note_line(n: Note, wall: std.time.Timestamp, now: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("time", std.time.format_rfc3339(std.time.Timestamp { ns: wall.ns - (now.to_i64() - n.at) }))
+    if n.change is .Some(c) {
+        w.field_str("by", c.by)
+        w.field_str("device", c.device)
+        w.field_str("service", c.service)
+        w.field_str("type", c.kind)
+        w.key("value")
+        hearth.database.write_value(mut w, c.value)
+        w.field_u64("aid", c.id.aid)
+        w.field_u64("iid", c.id.iid)
+    } else {
+        w.field_str("text", n.text)
+        w.field_bool("bad", n.bad)
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Reads a line of the log, or `None` if it is damaged.
+priv fn read_note(line: str, wall: std.time.Timestamp, now: u64) -> Option<Note> {
+    let v = std.json.decode_value_bytes(std.bytes.of_str(line), 4) catch { _ => return .None }
+    let time = std.time.parse_rfc3339(field_str(v, "time")) catch { _ => return .None }
+    let at = now.to_i64() - (wall.ns - time.ns)
+    let .Some(value) = v.get_view("value") else {
+        let text = field_str(v, "text")
+        if text.len() == 0 { return .None }
+        let bad = if v.get_view("bad") is .Some(b) { b.as_bool() ?? false } else { false }
+        return .Some(Note { at, text: move text, bad, change: .None })
+    }
+    let kept: hearth.plugin.Value = if value.as_bool() is .Some(on) {
+        .Bool { on }
+    } else if value.as_i64() is .Some(n) {
+        .Int { n }
+    } else if value.as_f64() is .Some(x) {
+        .Float { x }
+    } else {
+        .Text { s: if value.as_str() is .Some(s) { s.clone() } else { "" } }
+    }
+    let id = hearth.database.Id { aid: field_u64(v, "aid") ?? 0, iid: field_u64(v, "iid") ?? 0 }
+    .Some(Note {
+        at, text: "", bad: false
+        change: .Some(Change { id, by: field_str(v, "by"), device: field_str(v, "device"), service: field_str(v, "service"), kind: field_str(v, "type"), value: move kept })
+    })
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) && x.as_str() is .Some(s) { s.clone() } else { "" }
 }
 
 /// Someone is looking at the devices: asks for a fresh reading unless there is one, or one is coming.
@@ -528,4 +609,22 @@ pub fn Hub.report(mut h: Hub, plugin: u64, accessories: Option<Vec<hearth.plugin
         let _ = h.save()
     }
     h.notify(changed, 0)
+}
+
+test "activity reads back as it was, with its age" {
+    let wall = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let s: u64 = 1_000_000_000
+    let change = Change { id: hearth.database.Id { aid: 2, iid: 9 }, by: "Apple Home", device: "Home \"Office\"", service: "BC", kind: "12", value: .Float { x: 21.3 } }
+    let lines: Vec<str> = [
+        note_line(Note { at: 50 * s.to_i64(), text: "paired with HomeKit", bad: false, change: .None }, wall, 100 * s)
+        "{\"time\":\"half a li"
+        note_line(Note { at: 90 * s.to_i64(), text: "", bad: false, change: .Some(move change) }, wall, 100 * s)
+    ]
+    // The machine restarted 60 seconds later, and its clock began again.
+    let later = std.time.Timestamp { ns: wall.ns + 60 * s.to_i64() }
+    let first = read_note(lines[0], later, 5 * s)
+    assert first is .Some(n) && n.text == "paired with HomeKit" && n.at == -105 * s.to_i64()
+    assert read_note(lines[1], later, 5 * s) is .None
+    let last = read_note(lines[2], later, 5 * s)
+    assert last is .Some(n) && n.at == -65 * s.to_i64() && n.change is .Some(c) && c.device == "Home \"Office\"" && c.id.iid == 9 && c.value == .Float { x: 21.3 }
 }

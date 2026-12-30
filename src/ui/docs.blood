@@ -44,7 +44,7 @@ pub const DOCS: str = r##"<div id="d-start">
 <tr><td><code>config.json</code></td><td>Name, ports, plugins and their settings, including passwords</td></tr>
 <tr><td><code>hearth-state.json</code></td><td>The pairing, accessory numbers and who may use this dashboard</td></tr>
 </table>
-<p>The last 500 lines of activity are kept in memory, and start again after a restart.</p>
+<p>Activity is also kept in the <code>log</code> folder next to them, one JSON object per line. When a file reaches 1 MB, Hearth compresses it and starts another. The folder never grows past 100 MB; the oldest files go first. The dashboard and <code>hearth activity</code> show the last 500 entries.</p>
 <h3>Safety</h3>
 <ul>
 <li>A plugin can use only what it declares. The compiler refuses the rest, such as files or another plugin. It can still send its own settings anywhere over HTTPS, so read a plugin you didn't write.</li>

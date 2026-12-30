@@ -81,7 +81,9 @@ Both live in one folder, `/var/lib/hearth` on Linux, readable only by Hearth and
 | `config.json` | Name, ports, plugins and their settings, including passwords |
 | `hearth-state.json` | HomeKit identity and paired phones, accessory numbers, signed-in browsers, the command line's token |
 
-The last 500 lines of activity are kept in memory only, and start again after a restart.
+Activity goes to `log/activity.log` in the same folder, one JSON object per line, so a restart loses none of it. At 1 MB the file is compressed to `activity-00000001.log.gz` and so on, and the oldest are deleted before the folder can pass 100 MB. `journal.blood` does this without any outside tool. The last 500 lines are also held in memory, for the dashboard and `hearth activity`. Lines are not flushed one by one, so a power cut can lose the last few seconds.
+
+Messages about starting, stopping and network trouble go to the system's log instead: `journalctl` on Linux, which has its own limit, and `~/Library/Logs/Hearth.log` on a Mac.
 
 ## One set of operations
 

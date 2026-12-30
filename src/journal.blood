@@ -1,0 +1,229 @@
+/// The activity log on disk, so that a restart loses none of it: one JSON object per line. A full file
+/// is compressed and a new one begun, and the oldest go once all of them together would pass a limit.
+///
+/// Files are numbered and only ever grow or are replaced whole, so being stopped halfway through
+/// anything here loses nothing: opening the log again finishes the work.
+namespace hearth.journal
+
+const CURRENT: str = "activity.log"
+const PREFIX: str = "activity-"
+/// How big a file grows before it is compressed, to about a tenth of this.
+const PIECE: u64 = 1_000_000
+/// The most the whole folder may hold.
+const LIMIT: u64 = 100_000_000
+
+pub struct Journal {
+    pub folder: str
+    priv piece: u64
+    priv limit: u64
+    /// Bytes in the current file.
+    priv size: u64
+    /// The number the current file gets once it is full.
+    priv next: u64
+    /// Whether the last write failed, so that it is only complained about once.
+    priv failing: bool
+}
+
+priv struct Old { number: u64, name: str, packed: bool, size: u64 }
+
+/// Where the log is: beside the state file.
+pub fn folder(state_path: str) -> str {
+    let parts = std.text.split(state_path, "/")
+    "${state_path[0..state_path.len() - parts[parts.len() - 1].len()]}log"
+}
+
+/// Opens the log in `folder`, tidying up if Hearth was stopped at a bad moment.
+pub fn open(move folder: str) -> Journal needs { std.sys.Fs, std.sys.Stdio } { sized(move folder, PIECE, LIMIT) }
+
+priv fn sized(move folder: str, piece: u64, limit: u64) -> Journal needs { std.sys.Fs, std.sys.Stdio } {
+    let j = Journal { folder: move folder, piece, limit, size: 0, next: 1, failing: false }
+    let ready: Option<()> = try {
+        if !std.sys.Fs.exists(j.folder)? { std.sys.Fs.create_dir_mode(j.folder, 0o700)? }
+        for old in j.old()? { j.next = std.num.max(j.next, old.number + 1) }
+        let there = j.current()
+        j.size = there.len()
+        // A power cut can leave half a line, which must not spoil the one after it.
+        if there.len() > 0 && there[there.len() - 1] != 10 { j.append("\n")? }
+        j.tidy()?
+    }
+    j.report(ready is .Some(_))
+    j
+}
+
+/// Adds whole lines to the log.
+pub fn Journal.add(mut j: Journal, lines: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let done: Option<()> = try {
+        j.append(lines)?
+        if j.size >= j.piece {
+            std.sys.Fs.rename("${j.folder}/$CURRENT", "${j.folder}/${name(j.next)}")?
+            j.next += 1
+            j.size = 0
+            j.tidy()?
+        }
+    }
+    j.report(done is .Some(_))
+}
+
+/// The newest lines, at most `count` of them, oldest first.
+pub fn Journal.recent(j: Journal, count: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out = lines(j.current())
+    let all = j.old() catch { _ => return out }
+    let i = all.len()
+    while i > 0 && out.len() < count {
+        i -= 1
+        let old = all[i]
+        let bytes = std.sys.Fs.read("${j.folder}/${old.name}") catch { _ => continue }
+        if old.packed { bytes = std.compress.gzip.decompress(bytes, 2 * PIECE + LIMIT / 100) catch { _ => continue } }
+        let earlier = lines(bytes)
+        earlier.append_move(move out)
+        out = move earlier
+    }
+    out[out.len() - std.num.min(out.len(), count)..out.len()].to_vec()
+}
+
+priv fn name(number: u64) -> str {
+    let digits = "$number"
+    let zeros = ""
+    for _ in digits.len()..8 { zeros = "${zeros}0" }
+    "$PREFIX$zeros$digits.log"
+}
+
+priv fn lines(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(std.text.from_utf8_lossy(bytes), "\n") {
+        if line.len() > 0 { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn Journal.current(j: Journal) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read("${j.folder}/$CURRENT") catch { _ => [] }
+}
+
+priv fn Journal.append(mut j: Journal, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("${j.folder}/$CURRENT", std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    j.size += text.len()
+}
+
+/// The full files, oldest first. Anything else in the folder is not ours and is left alone.
+priv fn Journal.old(j: Journal) -> Vec<Old> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Old> = []
+    for e in std.sys.Fs.list(j.folder)? {
+        let packed = std.text.ends_with(e.name, ".gz")
+        let plain = if packed { e.name[0..e.name.len() - 3].clone() } else { e.name.clone() }
+        if plain.len() != name(0).len() || !std.text.starts_with(plain, PREFIX) { continue }
+        let number = std.text.parse_u64(plain[PREFIX.len()..PREFIX.len() + 8]) catch { _ => continue }
+        if plain != name(number) { continue }
+        out.push(Old { number, name: e.name.clone(), packed, size: std.sys.Fs.stat("${j.folder}/${e.name}")?.len })
+    }
+    std.sort.sort_by_key(mut out, |o: Old| -> u64 { o.number * 2 + (if o.packed { 1 } else { 0 }) })
+    out
+}
+
+/// Compresses full files, then drops the oldest until there is room for the current one to fill.
+priv fn Journal.tidy(mut j: Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for old in j.old()? {
+        if old.packed { continue }
+        let path = "${j.folder}/${old.name}"
+        // The compressed file appears whole or not at all, and only then does the other go.
+        std.sys.Fs.write_atomic("$path.gz", std.compress.gzip.compress(std.sys.Fs.read(path)?))?
+        std.sys.Fs.remove(path)?
+    }
+    let all = j.old()?
+    let total = j.piece
+    for old in all { total += old.size }
+    for old in all {
+        if total <= j.limit { break }
+        std.sys.Fs.remove("${j.folder}/${old.name}")?
+        total -= old.size
+    }
+}
+
+priv fn Journal.report(mut j: Journal, fine: bool) needs { std.sys.Stdio } {
+    if !fine && !j.failing { std.sys.Stdio.eprintln("cannot write the activity log in ${j.folder}") }
+    j.failing = !fine
+}
+
+// ---- Tests -----------------------------------------------------------------------------------
+
+/// Bytes in the whole folder.
+priv fn weight(j: Journal) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for e in std.sys.Fs.list(j.folder)? { total += std.sys.Fs.stat("${j.folder}/${e.name}")?.len }
+    total
+}
+
+test "the log is beside the state file" {
+    assert folder("/var/lib/hearth/hearth-state.json") == "/var/lib/hearth/log"
+    assert folder("hearth-state.json") == "log"
+}
+
+test "opening the log again finds every line, compressed or not" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let j = sized("/log", 100, 1_000_000)
+        for i in 0..50 { j.add("line $i, with some words in it\n") }
+        let again = sized("/log", 100, 1_000_000)
+        let all = again.recent(1000)
+        assert all.len() == 50
+        for i in 0..50 { assert all[i] == "line $i, with some words in it" }
+        let few = again.recent(3)
+        assert few.len() == 3 && few[0] == all[47] && few[2] == all[49]
+        // Full files are compressed, and new ones carry on the numbers.
+        let old = again.old()?
+        assert old.len() > 5 && !(old.any { o => !o.packed })
+        assert again.next == old[old.len() - 1].number + 1
+    }
+}
+
+test "the oldest files go, and the folder never passes its limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let j = sized("/log", 200, 1500)
+        for i in 0..400 {
+            j.add("line $i\n")
+            assert weight(j)? <= 1500 + 10
+        }
+        let left = j.recent(1000)
+        assert left.len() > 20 && left.len() < 400
+        // What is left is the newest, with nothing missing in between.
+        for i in 0..left.len() { assert left[i] == "line ${400 - left.len() + i}" }
+        assert j.old()?[0].number > 1
+    }
+}
+
+test "being stopped at a bad moment loses nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/log")?
+        // Compressed but not yet removed, set aside but not yet compressed, and half a line.
+        std.sys.Fs.write("/log/activity-00000001.log", b"one\n")?
+        std.sys.Fs.write("/log/activity-00000001.log.gz", std.compress.gzip.compress(b"one\n"))?
+        std.sys.Fs.write("/log/activity-00000002.log", b"two\n")?
+        std.sys.Fs.write("/log/activity.log", b"three\nfo")?
+        std.sys.Fs.write("/log/mine.txt", b"not Hearth's")?
+        let j = sized("/log", 1000, 1001)
+        j.add("five\n")
+        // The limit leaves no room for full files, and never touches anyone else's.
+        assert j.recent(10) == ["three", "fo", "five"]
+        assert std.sys.Fs.exists("/log/mine.txt")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/log")?
+        std.sys.Fs.write("/log/activity-00000001.log", b"one\n")?
+        std.sys.Fs.write("/log/activity-00000001.log.gz", std.compress.gzip.compress(b"one\n"))?
+        std.sys.Fs.write("/log/activity-00000002.log", b"two\n")?
+        let j = sized("/log", 1000, 100_000)
+        assert j.recent(10) == ["one", "two"]
+        assert j.old()?.len() == 2 && j.next == 3
+    }
+}
+
+test "a log that cannot be written is mentioned once" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/log", b"a file, not a folder")?
+        let j = sized("/log", 100, 1000)
+        j.add("a\n")
+        j.add("b\n")
+        assert std.text.split(std.sys.Stdio.Capture.stderr_text()?, "\n").len() == 2
+    }
+}

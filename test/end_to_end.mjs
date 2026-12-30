@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
 import https from 'node:https'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -357,8 +358,15 @@ assert.equal((await again.getCharacteristics([ACTIVE])).characteristics[0].value
 step(`survives 400 junk connections (memory ${before.toFixed(1)} MB before, ${memory().toFixed(1)} MB after)`)
 
 const seen = logins
+// Everything but the ages, which go on.
+const activity = async () => (await cli(['activity'])).activity.map(({ age, ...n }) => n)
+const lately = await activity()
+assert.ok(lately.length > 3 && lately.some((n) => n.by === 'Apple Home') && lately.some((n) => n.by === 'Command line') && lately.some((n) => n.text))
 await stop()
 await start()
+assert.deepEqual(await activity(), lately)
+assert.equal(statSync(join(dir, 'log')).mode & 0o777, 0o700)
+step('remembers its activity across a restart')
 assert.ok(!log.includes('not paired'))
 const back = client(pairing)
 const same = (await back.getAccessories()).accessories
@@ -376,6 +384,22 @@ assert.deepEqual(saved.plugins[0].settings, { username: 'new@example.com', passw
 assert.equal(statSync(join(dir, 'config.json')).mode & 0o777, 0o600)
 assert.equal((await api('GET', 'status')).status, 200)
 step('changes settings by restarting itself, keeping the pairing, sign-ins, other settings and secrets')
+
+// A nearly full file, and older ones that take up all the room there is.
+await stop()
+const logs = (name = '') => join(dir, 'log', name)
+const entry = JSON.stringify({ time: '2026-01-01T00:00:00Z', text: 'filler', bad: false }) + '\n'
+writeFileSync(logs('activity.log'), entry.repeat(Math.floor(999_990 / entry.length)))
+for (const n of [1, 2]) { writeFileSync(logs(`activity-0000000${n}.log.gz`), ''); truncateSync(logs(`activity-0000000${n}.log.gz`), 49_600_000) }
+await start()
+assert.deepEqual(readdirSync(logs()).sort(), ['activity-00000002.log.gz', 'activity.log'])
+await cli(['set', 'Office', 'heat-to=19'])
+await until(async () => existsSync(logs('activity-00000003.log.gz')) && !existsSync(logs('activity-00000003.log')), 'the full file is compressed')
+const packed = gunzipSync(readFileSync(logs('activity-00000003.log.gz'))).toString()
+assert.ok(packed.startsWith(entry) && JSON.parse(packed.trimEnd().split('\n').at(-1)).by === 'Command line')
+assert.ok(statSync(logs('activity-00000003.log.gz')).size < 100_000)
+assert.ok(readdirSync(logs()).reduce((sum, f) => sum + statSync(logs(f)).size, 0) < 100_000_000)
+step('compresses a full log, and drops the oldest before all of them reach 100 MB')
 
 const second = (await api('POST', 'link')).json.url.split('/').at(-1)
 await cli(['sign-out-all'])

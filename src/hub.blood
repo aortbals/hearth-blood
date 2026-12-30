@@ -1,0 +1,398 @@
+/// The HomeKit side of the bridge: every connection, what each may do, and what each is told.
+/// Bytes go in and out through [[Conn]]; `hearth.server` moves them to and from sockets.
+namespace hearth.hub
+
+const JSON: str = "application/hap+json"
+const TLV: str = "application/pairing+tlv8"
+const MAX_INPUT: u64 = 80_000
+
+pub struct Conn {
+    pub id: u64
+    pub fd: i32
+    /// When it last said something, on the monotonic clock.
+    pub seen: u64
+    /// Bytes to send, of which `sent` have gone.
+    pub output: std.bytes.Bytes
+    pub sent: u64
+    /// Close once `output` is sent.
+    pub closing: bool
+    pub secure: bool
+    priv raw: std.bytes.Bytes
+    priv input: std.bytes.Bytes
+    priv session: hearth.session.Session
+    priv verify: hearth.pairing.Verify
+    priv controller: str
+    priv watching: Vec<hearth.database.Id>
+    priv promised: Option<Promise>
+}
+
+/// A timed write: `/prepare` promises one with `pid` before `until`.
+@derive(Copy)
+priv struct Promise { pid: u64, until: u64 }
+
+pub fn Conn.new(id: u64, fd: i32, now: u64) -> Conn {
+    Conn {
+        id, fd, seen: now, output: std.bytes.Bytes.new(), sent: 0, closing: false, secure: false
+        raw: std.bytes.Bytes.new(), input: std.bytes.Bytes.new()
+        session: hearth.session.Session.none(), verify: hearth.pairing.Verify.new()
+        controller: "", watching: [], promised: .None
+    }
+}
+
+pub struct Hub {
+    pub state: hearth.state.State
+    pub database: hearth.database.Database
+    pub conns: Vec<Conn>
+    /// Accepted writes not yet handed to their plugins.
+    pub outbound: Vec<Outbound>
+    /// Set when what Bonjour announces has changed.
+    pub announce: bool
+    priv path: str
+    priv setup: hearth.pairing.Setup
+}
+
+pub struct Outbound { pub plugin: u64, pub write: hearth.plugin.Write }
+
+pub fn Hub.new(move state: hearth.state.State, name: str, move plugins: Vec<str>, move path: str) -> Hub {
+    let database = hearth.database.Database.new(name.clone(), state.identity.id.clone(), move plugins, state.known.clone())
+    Hub {
+        state: move state, database: move database, conns: [], outbound: [], announce: true
+        path: move path, setup: hearth.pairing.Setup.new()
+    }
+}
+
+/// Takes bytes that arrived on connection `i` and queues the answers.
+pub fn Hub.receive(mut h: Hub, i: u64, bytes: [u8], now: u64)
+    needs { hearth.native.Sys, std.sys.Random, std.os.Libc, std.sys.Stdio }
+{
+    h.conns[i].seen = now
+    if h.conns[i].secure {
+        h.conns[i].raw.push_bytes(bytes)
+        let plain = std.bytes.Bytes.new()
+        let used = h.conns[i].session.open(h.conns[i].raw.view_of(), mut plain) catch {
+            hearth.native.CryptoError {} => {
+                h.conns[i].closing = true
+                return
+            },
+        }
+        h.conns[i].raw.consume(used)
+        h.conns[i].input.push_bytes(plain)
+    } else {
+        h.conns[i].input.push_bytes(bytes)
+    }
+    while !h.conns[i].closing {
+        match hearth.http.parse(h.conns[i].input.view_of()) {
+            .Partial => {
+                if h.conns[i].input.len() > MAX_INPUT { h.conns[i].closing = true }
+                break
+            },
+            .Bad => {
+                h.conns[i].respond("400 Bad Request", JSON, "")
+                h.conns[i].closing = true
+            },
+            .Whole { request } => {
+                h.conns[i].input.consume(request.used)
+                let before = h.conns[i].secure
+                h.handle(i, request, now)
+                // Nothing may follow the last plain request until its answer has arrived.
+                if h.conns[i].secure && !before && h.conns[i].input.len() > 0 { h.conns[i].closing = true }
+            },
+        }
+    }
+}
+
+/// Forgets connection `i`, and any pairing it had begun.
+pub fn Hub.drop(mut h: Hub, i: u64) {
+    if h.setup.owner is .Some(id) && id == h.conns[i].id { h.setup.reset() }
+    let _ = h.conns.try_remove(i)
+}
+
+/// Queues one message, encrypted once the connection is.
+priv fn Conn.queue(mut c: Conn, head: str, body: [u8]) needs { hearth.native.Sys } {
+    let all = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    all.push_str(head)
+    all.push_bytes(body)
+    if !c.secure {
+        c.output.push_bytes(all.view_of())
+        return
+    }
+    c.session.seal(all.view_of(), mut c.output) catch { hearth.native.CryptoError {} => c.closing = true }
+}
+
+priv fn Conn.respond(mut c: Conn, status: str, kind: str, body: [u8]) needs { hearth.native.Sys } {
+    if body.len() == 0 {
+        // 204 must not carry a length; the others must.
+        let length = if std.text.starts_with(status, "204") { "" } else { "Content-Length: 0\r\n" }
+        c.queue("HTTP/1.1 $status\r\n$length\r\n", body)
+    } else {
+        c.queue("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n\r\n", body)
+    }
+}
+
+priv fn Conn.status(mut c: Conn, status: str, code: i64) needs { hearth.native.Sys } {
+    c.respond(status, JSON, "{\"status\":$code}")
+}
+
+priv fn Hub.save(mut h: Hub) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    h.state.known = h.database.known()
+    if hearth.state.save(h.path, h.state) { return true }
+    std.sys.Stdio.eprintln("cannot write ${h.path}")
+    false
+}
+
+priv fn Hub.handle(mut h: Hub, i: u64, r: hearth.http.Incoming, now: u64)
+    needs { hearth.native.Sys, std.sys.Random, std.os.Libc, std.sys.Stdio }
+{
+    let what = "${r.method} ${r.path}"
+    if what == "POST /pair-setup" {
+        let before = h.state.identity.clone()
+        let reply = h.setup.handle(mut h.state.identity, h.conns[i].id, r.body)
+        h.finish(i, move reply, before)
+        return
+    }
+    if what == "POST /pair-verify" {
+        let reply = h.conns[i].verify.handle(h.state.identity, r.body)
+        h.conns[i].respond("200 OK", TLV, reply.body)
+        if reply.outcome is .Verified { shared, controller } {
+            let session = hearth.session.Session.new(shared) catch {
+                hearth.native.CryptoError {} => {
+                    h.conns[i].closing = true
+                    return
+                },
+            }
+            h.conns[i].session = move session
+            h.conns[i].controller = controller.clone()
+            h.conns[i].secure = true
+        }
+        return
+    }
+    if what == "POST /identify" && !h.state.identity.paired() {
+        h.conns[i].respond("204 No Content", JSON, "")
+        return
+    }
+    if !h.conns[i].secure {
+        h.conns[i].status("470 Connection Authorization Required", -70401)
+        return
+    }
+    if what == "GET /accessories" {
+        h.conns[i].respond("200 OK", JSON, h.database.document(true))
+    } else if what == "GET /characteristics" {
+        h.read(i, r.query)
+    } else if what == "PUT /characteristics" {
+        h.write(i, r.body, now)
+    } else if what == "PUT /prepare" {
+        h.promise(i, r.body, now)
+    } else if what == "POST /pairings" {
+        let before = h.state.identity.clone()
+        let reply = hearth.pairing.manage(mut h.state.identity, h.conns[i].controller, r.body)
+        h.finish(i, move reply, before)
+    } else {
+        h.conns[i].respond("404 Not Found", JSON, "")
+    }
+}
+
+/// Saves a changed controller list before confirming it, or undoes the change.
+priv fn Hub.finish(mut h: Hub, i: u64, move reply: hearth.pairing.Reply, before: hearth.pairing.Identity)
+    needs { hearth.native.Sys, std.os.Libc, std.sys.Stdio }
+{
+    if !(reply.outcome is .Changed) {
+        h.conns[i].respond("200 OK", TLV, reply.body)
+        return
+    }
+    if !h.save() {
+        h.state.identity = before.clone()
+        h.conns[i].respond("500 Internal Server Error", JSON, "")
+        return
+    }
+    h.conns[i].respond("200 OK", TLV, reply.body)
+    if before.paired() != h.state.identity.paired() {
+        h.announce = true
+        std.sys.Stdio.eprintln(if before.paired() { "unpaired from HomeKit" } else { "paired with HomeKit" })
+    }
+    // A controller that was removed loses its open connections too.
+    for j in 0..h.conns.len() {
+        if h.conns[j].secure && h.state.identity.find(h.conns[j].controller) is .None { h.conns[j].closing = true }
+    }
+}
+
+// ---- Characteristics -------------------------------------------------------------------------
+
+priv fn parse_ids(text: str) -> Option<Vec<hearth.database.Id>> {
+    let ids: Vec<hearth.database.Id> = []
+    for part in std.text.split(text, ",") {
+        let pair = std.text.split(part, ".")
+        if pair.len() != 2 { return .None }
+        let id: Option<hearth.database.Id> = try {
+            hearth.database.Id { aid: std.text.parse_u64(pair[0])?, iid: std.text.parse_u64(pair[1])? }
+        }
+        let .Some(good) = id else { return .None }
+        ids.push(good)
+    }
+    .Some(ids)
+}
+
+priv fn Hub.read(mut h: Hub, i: u64, query: str) needs { hearth.native.Sys } {
+    let .Some(ids) = parse_ids(hearth.http.query_value(query, "id") ?? "") else {
+        h.conns[i].status("400 Bad Request", hearth.database.INVALID)
+        return
+    }
+    let meta = hearth.http.query_value(query, "meta") ?? "0"
+    let ev = hearth.http.query_value(query, "ev") ?? "0"
+    let bad = ids.any { id => h.database.read(id).is_err() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("characteristics")
+    w.begin_array()
+    for id in ids {
+        w.begin_object()
+        w.field_u64("aid", id.aid)
+        w.field_u64("iid", id.iid)
+        if meta == "1" { h.database.describe(id, mut w) }
+        if ev == "1" { w.field_bool("ev", h.conns[i].watching.any { x => x == id }) }
+        match h.database.read(id) {
+            .Ok(v) => {
+                w.key("value")
+                hearth.database.write_value(mut w, v)
+                if bad { w.field_i64("status", 0) }
+            },
+            .Err(code) => w.field_i64("status", code),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    h.conns[i].respond(if bad { "207 Multi-Status" } else { "200 OK" }, JSON, std.json.Writer.finish(move w))
+}
+
+priv fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+priv fn Hub.promise(mut h: Hub, i: u64, body: [u8], now: u64) needs { hearth.native.Sys } {
+    let json = std.json.decode_value_bytes(body, 8) catch { _ => std.json.Value.Null }
+    if field_u64(json, "pid") is .Some(pid) && field_u64(json, "ttl") is .Some(ttl) {
+        h.conns[i].promised = .Some(Promise { pid, until: now + std.num.min(ttl, 60_000) * 1_000_000 })
+        h.conns[i].status("200 OK", 0)
+    } else {
+        h.conns[i].status("400 Bad Request", hearth.database.INVALID)
+    }
+}
+
+priv fn Hub.write(mut h: Hub, i: u64, body: [u8], now: u64) needs { hearth.native.Sys } {
+    let json = std.json.decode_value_bytes(body, 8) catch { _ => std.json.Value.Null }
+    let count: u64 = 0
+    if json.get_view("characteristics") is .Some(list) {
+        while list.at_view(count) is .Some(_) { count += 1 }
+    }
+    if count == 0 {
+        h.conns[i].status("400 Bad Request", hearth.database.INVALID)
+        return
+    }
+    let late = false
+    if field_u64(json, "pid") is .Some(pid) {
+        late = !(h.conns[i].promised is .Some(p) && p.pid == pid && now <= p.until)
+        h.conns[i].promised = .None
+    }
+
+    let w = std.json.Writer.new()
+    let failed = false
+    let answered = false
+    let changed: Vec<hearth.database.Id> = []
+    w.begin_object()
+    w.key("characteristics")
+    w.begin_array()
+    for n in 0..count {
+        let .Some(list) = json.get_view("characteristics") else { break }
+        let .Some(item) = list.at_view(n) else { break }
+        let id = hearth.database.Id { aid: field_u64(item, "aid") ?? 0, iid: field_u64(item, "iid") ?? 0 }
+        let status = if late { hearth.database.INVALID } else { hearth.database.OK }
+        if status == 0 && item.get_view("ev") is .Some(ev) {
+            status = h.database.watchable(id)
+            if status == 0 {
+                h.conns[i].watching.retain { x => x != id }
+                if ev.as_bool() ?? false { h.conns[i].watching.push(id) }
+            }
+        }
+        if status == 0 && item.get_view("value") is .Some(value) {
+            match h.database.write(id, value) {
+                .Refused { status: code } => status = code,
+                .Ignored => {},
+                .Pass { plugin, write } => {
+                    h.outbound.push(Outbound { plugin, write: write.clone() })
+                    changed.push(id)
+                },
+            }
+        }
+        if status != 0 { failed = true }
+        w.begin_object()
+        w.field_u64("aid", id.aid)
+        w.field_u64("iid", id.iid)
+        w.field_i64("status", status)
+        let wants = if item.get_view("r") is .Some(r) { r.as_bool() ?? false } else { false }
+        if wants && status == 0 && h.database.read(id) is .Ok(v) {
+            answered = true
+            w.key("value")
+            hearth.database.write_value(mut w, v)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    if failed || answered {
+        h.conns[i].respond("207 Multi-Status", JSON, std.json.Writer.finish(move w))
+    } else {
+        h.conns[i].respond("204 No Content", JSON, "")
+    }
+    h.notify(changed, h.conns[i].id)
+}
+
+/// Tells every subscribed connection except `except` the new values of `ids`.
+pub fn Hub.notify(mut h: Hub, ids: Vec<hearth.database.Id>, except: u64) needs { hearth.native.Sys } {
+    for i in 0..h.conns.len() {
+        if h.conns[i].id == except || !h.conns[i].secure || h.conns[i].closing { continue }
+        let w = std.json.Writer.new()
+        let any = false
+        w.begin_object()
+        w.key("characteristics")
+        w.begin_array()
+        for id in ids {
+            if !(h.conns[i].watching.any { x => x == id }) { continue }
+            if h.database.read(id) is .Ok(v) {
+                any = true
+                w.begin_object()
+                w.field_u64("aid", id.aid)
+                w.field_u64("iid", id.iid)
+                w.key("value")
+                hearth.database.write_value(mut w, v)
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        if any {
+            let body = std.json.Writer.finish(move w)
+            h.conns[i].queue("EVENT/1.0 200 OK\r\nContent-Type: $JSON\r\nContent-Length: ${body.len()}\r\n\r\n", body)
+        }
+    }
+}
+
+/// Takes a plugin's report: new values go to subscribers, and a new shape raises the number that
+/// tells controllers to read everything again.
+pub fn Hub.report(mut h: Hub, plugin: u64, accessories: Option<Vec<hearth.plugin.Accessory>>)
+    needs { hearth.native.Sys, std.os.Libc, std.sys.Stdio }
+{
+    let .Some(all) = accessories else {
+        h.database.offline(plugin)
+        return
+    }
+    let changed = h.database.update(plugin, all.clone())
+    let shape = hearth.hex.encode(std.crypto.sha512(h.database.document(false)))
+    if shape != h.state.shape {
+        h.state.shape = move shape
+        h.state.number += 1
+        h.announce = true
+        let _ = h.save()
+    }
+    h.notify(changed, 0)
+}

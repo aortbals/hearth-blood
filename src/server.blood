@@ -1,0 +1,294 @@
+/// The event loop: one thread, every socket non-blocking, one readiness queue. It moves bytes
+/// between sockets and [[hearth.hub.Hub]], keeps Bonjour informed, and passes writes to plugins
+/// and their reports back.
+namespace hearth.server
+
+const LISTENER: u64 = 1
+pub const REPORTS: u64 = 2
+const BONJOUR: u64 = 3
+const SIGNALS: u64 = 4
+/// Connection tokens count up from here and are never reused, so an event that outlives its
+/// connection matches nothing.
+const FIRST_CONN: u64 = 16
+
+const MAX_CONNS: u64 = 32
+/// A connection that has not verified and says nothing for this long is closed. Otherwise a
+/// stranger could hold pair-setup, which only one connection may use at a time.
+const STRANGER_LIFE: u64 = 180 * SECOND
+const MAX_UNSENT: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+
+/// Bonjour's socket and when to speak next.
+priv struct Bonjour {
+    fd: Option<i32>
+    address: Vec<u8>
+    /// Unprompted announcements still to make, a second apart.
+    left: u64
+    next: u64
+    answered: u64
+    checked: u64
+}
+
+pub struct Settings { pub name: str, pub port: u16 }
+
+@derive(Copy)
+priv struct Moved { n: u64, open: bool }
+
+/// Reads what is there onto `into`. `open` is false once the peer has gone.
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 16_384)?
+        Moved { n, open: n > 0 }
+    } catch { e => Moved { n: 0, open: temporary(e) } }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, from: std.bytes.Bytes, at: u64) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put = try { Moved { n: std.sys.Net.send_from(f, from, at)?, open: true } } catch { e => Moved { n: 0, open: temporary(e) } }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn temporary(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, writable: bool) -> bool needs { std.sys.Poll } {
+    let interest = std.sys.Interest.of(.Readable)
+    if writable { interest = interest.with(.Writable) }
+    let tag = std.sys.Token { raw: token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tag, interest)?
+        true
+    } catch {
+        _ => try {
+            std.sys.Poll.register(mut poll, fd, tag, interest)?
+            true
+        } catch { _ => false },
+    }
+}
+
+/// Sends what connection `i` has queued. Returns whether it is still open.
+priv fn flush(mut poll: std.sys.Poller, mut h: hearth.hub.Hub, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while h.conns[i].sent < h.conns[i].output.len() {
+        let put = write_some(h.conns[i].fd, h.conns[i].output, h.conns[i].sent)
+        if !put.open { return false }
+        if put.n == 0 { break }
+        h.conns[i].sent += put.n
+    }
+    let left = h.conns[i].output.len() - h.conns[i].sent
+    if left == 0 {
+        h.conns[i].output = std.bytes.Bytes.new()
+        h.conns[i].sent = 0
+        if h.conns[i].closing { return false }
+    }
+    left <= MAX_UNSENT && watch(mut poll, h.conns[i].fd, h.conns[i].id, left > 0)
+}
+
+priv fn hang_up(mut poll: std.sys.Poller, mut h: hearth.hub.Hub, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, h.conns[i].fd) catch { _ => {} }
+    close(h.conns[i].fd)
+    h.drop(i)
+}
+
+priv fn accept_all(mut poll: std.sys.Poller, mut h: hearth.hub.Hub, listener: i32, mut next_id: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    loop {
+        let f = std.os.from_raw(listener)
+        let got: Option<i32> = try { std.os.into_raw(std.sys.Net.accept_nonblocking(f)?) }
+        let _ = std.os.into_raw(move f)
+        let .Some(fd) = got else { break }
+        if h.conns.len() >= MAX_CONNS {
+            // Phones leave without saying goodbye: make room by closing the quietest connection.
+            let oldest: u64 = 0
+            for i in 1..h.conns.len() {
+                if h.conns[i].seen < h.conns[oldest].seen { oldest = i }
+            }
+            hang_up(mut poll, mut h, oldest)
+        }
+        if watch(mut poll, fd, next_id, false) {
+            h.conns.push(hearth.hub.Conn.new(next_id, fd, now))
+        } else {
+            close(fd)
+        }
+        next_id += 1
+    }
+}
+
+// ---- Bonjour ---------------------------------------------------------------------------------
+
+priv fn announcement(h: hearth.hub.Hub, s: Settings, address: Vec<u8>) -> hearth.mdns.Announcement {
+    hearth.mdns.Announcement {
+        name: s.name.clone(), id: h.state.identity.id.clone(), number: h.state.number
+        paired: h.state.identity.paired(), port: s.port, address: address.clone()
+    }
+}
+
+priv fn multicast(fd: i32, packet: [u8]) needs { std.sys.Net } {
+    let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([224, 0, 0, 251]), 5353)
+    let f = std.os.from_raw(fd)
+    let _: Option<u64> = try { std.sys.Net.send_to(f, to, packet)? }
+    let _ = std.os.into_raw(move f)
+}
+
+/// Follows the machine's address, reopening the socket when it changes, and makes announcements
+/// that are due.
+priv fn tend(mut poll: std.sys.Poller, h: hearth.hub.Hub, s: Settings, mut b: Bonjour, now: u64)
+    needs { hearth.native.Sys, std.sys.Net, std.sys.Poll }
+{
+    if now >= b.checked {
+        b.checked = now + 30 * SECOND
+        let address = hearth.native.multicast_address() ?? []
+        if address != b.address || b.fd is .None {
+            if b.fd is .Some(old) {
+                std.sys.Poll.deregister(mut poll, old) catch { _ => {} }
+                close(old)
+                b.fd = .None
+            }
+            if address.len() == 4 && hearth.native.multicast_socket(address) is .Some(fd) {
+                let _ = watch(mut poll, fd, BONJOUR, false)
+                b.fd = .Some(fd)
+                b.left = 3
+                b.next = now
+            }
+            b.address = move address
+        }
+    }
+    if b.fd is .Some(fd) && b.left > 0 && now >= b.next {
+        multicast(fd, announcement(h, s, b.address).packet(false))
+        b.left -= 1
+        b.next = now + SECOND
+    }
+}
+
+priv fn listen_to_questions(h: hearth.hub.Hub, s: Settings, mut b: Bonjour, now: u64) needs { std.sys.Net } {
+    let .Some(fd) = b.fd else { return }
+    let me = announcement(h, s, b.address)
+    let asked = false
+    // A bounded number per turn, so a noisy network cannot starve HomeKit.
+    for _ in 0..64 {
+        let packet = std.bytes.Bytes.new()
+        let f = std.os.from_raw(fd)
+        let got: Option<std.sys.DatagramInfo> = try { std.sys.Net.recv_from(f, mut packet, 9000)? }
+        let _ = std.os.into_raw(move f)
+        if got is .None { break }
+        if me.asked(packet.view_of()) { asked = true }
+    }
+    if asked && now >= b.answered {
+        multicast(fd, me.packet(false))
+        b.answered = now + SECOND
+    }
+}
+
+// ---- Plugins ---------------------------------------------------------------------------------
+
+/// Hands each plugin its writes as one command. A plugin too far behind to take more loses them,
+/// and its next report shows HomeKit the true values.
+priv fn dispatch(mut h: hearth.hub.Hub, commands: Vec<std.sync.Channel<hearth.host.Command>>, mut sent: Vec<u64>) {
+    if h.outbound.len() == 0 { return }
+    for p in 0..sent.len() {
+        let writes: Vec<hearth.plugin.Write> = []
+        for o in h.outbound {
+            if o.plugin == p { writes.push(o.write.clone()) }
+        }
+        if writes.len() == 0 { continue }
+        let command = hearth.host.Command { number: sent[p] + 1, writes: move writes }
+        if commands[p].try_send(move command) is .Ok(_) { sent[p] += 1 }
+    }
+    h.outbound = []
+}
+
+/// Serves until told to stop by a signal.
+pub fn serve(mut h: hearth.hub.Hub, s: Settings, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher,
+             commands: Vec<std.sync.Channel<hearth.host.Command>>, reports: std.sync.Channel<hearth.host.Report>)
+    needs { hearth.native.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
+    }
+    // HomeKit forgets the room and automations of an accessory it finds missing, so the bridge
+    // stays silent until every plugin that has had accessories before has reported them.
+    let waiting: Vec<bool> = []
+    // How many commands each plugin has been sent.
+    let sent: Vec<u64> = Vec.filled(commands.len(), 0)
+    for p in 0..commands.len() { waiting.push(h.database.has_known(p)) }
+
+    let listener: Option<i32> = .None
+    let bonjour = Bonjour { fd: .None, address: [], left: 0, next: 0, answered: 0, checked: 0 }
+    let next_id = FIRST_CONN
+    let events: Vec<std.sys.PollEvent> = []
+    let running = true
+    while running {
+        let now = std.sys.Clock.now()
+        if listener is .None && !(waiting.any { w => w }) {
+            let any = std.sys.SocketAddr.unspecified(s.port)
+            let f = std.sys.Net.listen(any, std.sys.ListenOptions {})?
+            std.sys.Net.set_nonblocking(f, true) catch { _ => {} }
+            let fd = std.os.into_raw(move f)
+            let _ = watch(mut poll, fd, LISTENER, false)
+            listener = .Some(fd)
+            h.announce = true
+            std.sys.Stdio.eprintln("listening on port ${s.port}")
+        }
+        if listener is .Some(_) {
+            if h.announce {
+                h.announce = false
+                bonjour.left = 3
+                bonjour.next = now
+            }
+            tend(mut poll, h, s, mut bonjour, now)
+        }
+        let nap = if bonjour.fd is .Some(_) && bonjour.left > 0 { SECOND } else { 10 * SECOND }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(nap))?
+        let woke = std.sys.Clock.now()
+        for e in events {
+            let token = e.token.raw
+            if token == LISTENER {
+                if listener is .Some(fd) { accept_all(mut poll, mut h, fd, mut next_id, woke) }
+            } else if token == BONJOUR {
+                listen_to_questions(h, s, mut bonjour, woke)
+            } else if token == SIGNALS {
+                while (std.sys.Signals.try_recv(signals) catch { _ => .None }) is .Some(_) { running = false }
+            } else if token >= FIRST_CONN {
+                let .Some(i) = h.conns.find_index({ c => c.id == token }) else { continue }
+                let open = true
+                if e.readable || e.hangup {
+                    let bytes = std.bytes.Bytes.new()
+                    let got = read_some(h.conns[i].fd, mut bytes)
+                    open = got.open
+                    if got.n > 0 { h.receive(i, bytes.view_of(), woke) }
+                }
+                if !open { hang_up(mut poll, mut h, i) }
+            }
+        }
+        loop {
+            match reports.try_recv() {
+                .Ok(r) => {
+                    waiting[r.plugin] = false
+                    // A report older than the latest command would undo what was just asked for.
+                    if r.number == sent[r.plugin] || r.accessories is .None { h.report(r.plugin, r.accessories) }
+                },
+                .Err(_) => break,
+            }
+        }
+        dispatch(mut h, commands, mut sent)
+        let i = h.conns.len()
+        while i > 0 {
+            i -= 1
+            if !h.conns[i].secure && woke > h.conns[i].seen + STRANGER_LIFE { h.conns[i].closing = true }
+            if (h.conns[i].output.len() > 0 || h.conns[i].closing) && !flush(mut poll, mut h, i) { hang_up(mut poll, mut h, i) }
+        }
+    }
+    if bonjour.fd is .Some(fd) { multicast(fd, announcement(h, s, bonjour.address).packet(true)) }
+}

@@ -1,0 +1,188 @@
+/// Bonjour: tells the network a HomeKit bridge is here (RFC 6762 and 6763). Only the bytes are
+/// built here; `hearth.server` owns the socket.
+namespace hearth.mdns
+
+const A: u16 = 1
+const PTR: u16 = 12
+const TXT: u16 = 16
+const SRV: u16 = 33
+const ANY: u16 = 255
+/// Class IN with the cache-flush bit: this answer replaces older ones.
+const FLUSH: u16 = 0x8001
+const IN: u16 = 1
+const SERVICE: str = "_hap._tcp.local"
+const DIRECTORY: str = "_services._dns-sd._udp.local"
+
+/// What the bridge announces about itself.
+pub struct Announcement {
+    pub name: str
+    /// The bridge's identifier, `XX:XX:XX:XX:XX:XX`.
+    pub id: str
+    /// The configuration number, raised whenever the set of accessories changes shape.
+    pub number: u64
+    pub paired: bool
+    pub port: u16
+    pub address: Vec<u8>
+}
+
+priv fn Announcement.host(a: Announcement) -> str {
+    "hearth-${std.text.ascii_lower_str(std.text.replace(a.id, ":", ""))}.local"
+}
+
+priv fn push_labels(mut out: std.bytes.Bytes, name: str) {
+    for label in std.text.split(name, ".") {
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0)
+}
+
+/// `<name>._hap._tcp.local`. The name is one label, whatever dots it has.
+priv fn push_instance(mut out: std.bytes.Bytes, name: str) {
+    let label = std.bytes.of_str(name)
+    let n = std.num.min(label.len(), 63)
+    out.push_byte(n.to_u8())
+    out.push_bytes(label.view_of()[0..n])
+    push_labels(mut out, SERVICE)
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, kind: u16, class: u16, ttl: u32, data: [u8]) {
+    out.push_u16_be(kind)
+    out.push_u16_be(class)
+    out.push_u32_be(ttl)
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+}
+
+/// Every record in one packet. A `ttl_scale` of 0 withdraws them.
+pub fn Announcement.packet(a: Announcement, goodbye: bool) -> Vec<u8> {
+    let long: u32 = if goodbye { 0 } else { 4500 }
+    let short: u32 = if goodbye { 0 } else { 120 }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_u16_be(0)
+    out.push_u16_be(0x8400)
+    out.push_u16_be(0)
+    out.push_u16_be(5)
+    out.push_u32_be(0)
+
+    let service = std.bytes.Bytes.new()
+    push_labels(mut service, SERVICE)
+    push_labels(mut out, DIRECTORY)
+    push_record(mut out, PTR, IN, long, service)
+
+    let instance = std.bytes.Bytes.new()
+    push_instance(mut instance, a.name)
+    push_labels(mut out, SERVICE)
+    push_record(mut out, PTR, IN, long, instance)
+
+    let srv = std.bytes.Bytes.new()
+    srv.push_u32_be(0)
+    srv.push_u16_be(a.port)
+    push_labels(mut srv, a.host())
+    out.push_bytes(instance)
+    push_record(mut out, SRV, FLUSH, short, srv)
+
+    let txt = std.bytes.Bytes.new()
+    // sf=1 invites pairing; ci=2 is a bridge.
+    let state = if a.paired { "0" } else { "1" }
+    for pair in ["c#=${a.number}", "ff=0", "id=${a.id}", "md=${a.name}", "pv=1.1", "s#=1", "sf=$state", "ci=2"] {
+        txt.push_byte(pair.len().to_u8())
+        txt.push_str(pair)
+    }
+    out.push_bytes(instance)
+    push_record(mut out, TXT, FLUSH, long, txt)
+
+    push_labels(mut out, a.host())
+    push_record(mut out, A, FLUSH, short, a.address)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Whether `packet` asks about anything this bridge announces. Any malformed packet is `false`.
+pub fn Announcement.asked(a: Announcement, packet: [u8]) -> bool {
+    if packet.len() < 12 || packet[2] >= 128 { return false }
+    let count = packet[4].to_u64() * 256 + packet[5].to_u64()
+    let instance = std.text.ascii_lower_str("${a.name}.$SERVICE")
+    let at: u64 = 12
+    for _ in 0..count {
+        let .Some(name) = read_name(packet, at) else { return false }
+        if name.next + 4 > packet.len() { return false }
+        let kind = packet[name.next].to_u16() * 256 + packet[name.next + 1].to_u16()
+        at = name.next + 4
+        let text = std.text.ascii_lower_str(name.text)
+        let pointer = kind == PTR || kind == ANY
+        if pointer && (text == SERVICE || text == DIRECTORY) { return true }
+        if (kind == SRV || kind == TXT || kind == ANY) && text == instance { return true }
+        if (kind == A || kind == ANY) && text == a.host() { return true }
+    }
+    false
+}
+
+priv struct Name { text: str, next: u64 }
+
+/// Reads a possibly compressed name. Pointers must go backwards, which rules out loops.
+priv fn read_name(packet: [u8], start: u64) -> Option<Name> {
+    let bytes: Vec<u8> = []
+    let at = start
+    let next: u64 = 0
+    let floor = start
+    loop {
+        if at >= packet.len() || bytes.len() > 255 { return .None }
+        let n = packet[at].to_u64()
+        if n == 0 {
+            if next == 0 { next = at + 1 }
+            break
+        }
+        if n >= 192 {
+            if at + 1 >= packet.len() { return .None }
+            let to = (n - 192) * 256 + packet[at + 1].to_u64()
+            if to >= floor { return .None }
+            if next == 0 { next = at + 2 }
+            floor = to
+            at = to
+            continue
+        }
+        if n > 63 || at + 1 + n > packet.len() { return .None }
+        if bytes.len() > 0 { bytes.push('.') }
+        bytes.push_bytes(packet[at + 1..at + 1 + n])
+        at += 1 + n
+    }
+    .Some(Name { text: std.text.from_utf8_lossy(bytes), next })
+}
+
+priv fn sample() -> Announcement {
+    Announcement { name: "Hearth 1234", id: "AA:BB:CC:DD:12:34", number: 3, paired: false, port: 51827, address: [192, 0, 2, 1] }
+}
+
+priv fn question(name: str, kind: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    push_labels(mut out, name)
+    out.push_u16_be(kind)
+    out.push_u16_be(1)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "answers questions about itself and no others" {
+    let a = sample()
+    assert a.asked(question("_hap._tcp.local", PTR))
+    assert a.asked(question("_HAP._tcp.local", ANY))
+    assert a.asked(question("hearth-aabbccdd1234.local", A))
+    assert a.asked(question("Hearth 1234._hap._tcp.local", SRV))
+    assert !a.asked(question("_airplay._tcp.local", PTR))
+    assert !a.asked(a.packet(false))
+}
+
+test "a name that points at itself is refused" {
+    let loops: Vec<u8> = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 192, 12, 0, 12, 0, 1]
+    assert !sample().asked(loops)
+}
+
+test "arbitrary packets never trap" (seed: u64, mut random: std.Tape) {
+    let bytes: Vec<u8> = [0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]
+    for _ in 0..random.pick(90) { bytes.push(random.draw<u8>()) }
+    let _ = sample().asked(bytes)
+    assert true
+}

@@ -1,0 +1,34 @@
+/// What must survive a restart. Losing it would mean pairing again, so it is written to disk and
+/// flushed before HomeKit hears that anything changed.
+namespace hearth.state
+
+@derive(std.Json)
+pub struct State {
+    pub identity: hearth.pairing.Identity
+    /// Raised whenever the set of accessories changes shape; tells controllers to read it again.
+    pub number: u64
+    pub shape: str
+    pub known: Vec<hearth.database.Known>
+}
+
+/// Why the state file cannot be used. Starting over would silently unpair the bridge, so the
+/// program stops instead.
+pub struct BadState { pub why: str }
+
+pub fn load(path: str) -> State needs { std.sys.Fs, std.sys.Random } fails { BadState } {
+    let there = std.sys.Fs.exists(path) catch { _ => fail BadState { why: "cannot look at $path" } }
+    if !there {
+        let identity = hearth.pairing.new_identity() catch { _ => fail BadState { why: "no random numbers available" } }
+        return State { identity: move identity, number: 1, shape: "", known: [] }
+    }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail BadState { why: "cannot read $path" } }
+    std.json.decode_bytes<State>(bytes) catch { _ => fail BadState { why: "$path is damaged; restore it, or delete it to pair again" } }
+}
+
+/// Replaces the file in one step, readable only by its owner.
+pub fn save(path: str, state: State) -> bool needs { std.os.Libc } {
+    try {
+        std.os.save_atomic(path, std.json.encode(state))?
+        true
+    } catch { _ => false }
+}

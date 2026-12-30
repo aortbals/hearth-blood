@@ -103,3 +103,7 @@ The last line needs Node and takes about 30 seconds. To build for Linux from any
 ## Thanks
 
 What is known about Mitsubishi's undocumented service comes from [homebridge-mitsubishi-heatpump](https://github.com/ukaratay/homebridge-mitsubishi-heatpump), [ha-comfort](https://github.com/dkmcgowan/ha-comfort) and [pykumo](https://github.com/dlarrick/pykumo). This project is not affiliated with Mitsubishi Electric or Apple.
+
+## License
+
+[MIT](LICENSE)

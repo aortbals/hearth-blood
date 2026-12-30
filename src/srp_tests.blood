@@ -1,0 +1,63 @@
+namespace hearth.srp
+
+/// The controller's half, for tests: returns its public key, its proof and the session key.
+pub struct Client {
+    pub public: Vec<u8>
+    pub proof: Vec<u8>
+    pub key: Vec<u8>
+}
+
+pub fn client(secret: [u8], code: str, salt: [u8], server: [u8]) -> Client
+    needs { hearth.native.Sys } fails { hearth.native.CryptoError }
+{
+    let n = prime()
+    let g: Vec<u8> = [5]
+    let zero: Vec<u8> = [0]
+    let a = hearth.native.modexp(g, secret, n)?
+    let u = hash2(a, server)
+    let x = hash2(salt, hash2("$USER:", code))
+    let k = hash2(n, pad(g))
+    // S = (B - k*g^x) ^ a * (B - k*g^x) ^ (u*x), with -k*g^x written as (N-1)*k*g^x.
+    let less = n.clone()
+    less[SIZE - 1] -= 1
+    let kv = hearth.native.modmuladd(k, hearth.native.modexp(g, x, n)?, zero, n)?
+    let base = hearth.native.modmuladd(less, kv, server, n)?
+    let left = hearth.native.modexp(base, secret, n)?
+    let right = hearth.native.modexp(hearth.native.modexp(base, u, n)?, x, n)?
+    let key = std.crypto.sha512(hearth.native.modmuladd(left, right, zero, n)?).to_vec()
+    let hn = std.crypto.sha512(n)
+    let hg = std.crypto.sha512(g)
+    let mixed: Vec<u8> = []
+    for i in 0..hn.len() { mixed.push(hn[i] ^ hg[i]) }
+    let h = std.crypto.Sha512.new()
+    h.update(mixed)
+    h.update(std.crypto.sha512(USER))
+    h.update(salt)
+    h.update(a)
+    h.update(server)
+    h.update(key)
+    Client { public: move a, proof: h.finish().to_vec(), key: move key }
+}
+
+test "both sides agree on a key only when the code matches" {
+    provide { hearth.native.Sys } {
+        let salt: Vec<u8> = Vec.filled(16, 4)
+        let s = Server.new(salt.clone(), Vec.filled(32, 5), "031-45-154")?
+        let secret: Vec<u8> = Vec.filled(32, 6)
+        let good = client(secret, "031-45-154", salt, s.public())?
+        let agreed = s.agree(good.public, good.proof)?
+        assert agreed.key == good.key
+        let bad = client(secret, "031-45-155", salt, s.public())?
+        assert (try s.agree(bad.public, bad.proof)).is_err()
+    }
+}
+
+test "a public key of zero or N is refused" {
+    provide { hearth.native.Sys } {
+        let s = Server.new(Vec.filled(16, 4), Vec.filled(32, 5), "031-45-154")?
+        let zero: Vec<u8> = Vec.filled(384, 0)
+        let proof: Vec<u8> = Vec.filled(64, 0)
+        assert (try s.agree(zero, proof)).is_err()
+        assert (try s.agree(prime(), proof)).is_err()
+    }
+}

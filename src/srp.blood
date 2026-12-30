@@ -1,0 +1,103 @@
+/// The accessory's half of SRP-6a as HomeKit uses it: the 3072-bit group of RFC 5054 with SHA-512
+/// and the fixed user name `Pair-Setup`. It proves both sides know the setup code without
+/// sending it.
+namespace hearth.srp
+
+const PRIME: str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a93ad2caffffffffffffffff"
+const SIZE: u64 = 384
+const USER: str = "Pair-Setup"
+
+pub struct Server {
+    priv salt: Vec<u8>
+    priv secret: Vec<u8>
+    priv verifier: Vec<u8>
+    priv public: Vec<u8>
+}
+
+/// Both sides agreed. `key` is the shared session key, `proof` is sent back to the controller.
+pub struct Agreed {
+    pub key: Vec<u8>
+    pub proof: Vec<u8>
+}
+
+priv fn prime() -> Vec<u8> { hearth.hex.decode(PRIME) ?? [] }
+
+priv fn pad(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(SIZE - std.num.min(bytes.len(), SIZE), 0)
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn hash2(a: [u8], b: [u8]) -> Vec<u8> {
+    let h = std.crypto.Sha512.new()
+    h.update(a)
+    h.update(b)
+    h.finish().to_vec()
+}
+
+/// `salt` is 16 random bytes and `secret` 32. `code` is the setup code as `XXX-XX-XXX`.
+pub fn Server.new(move salt: Vec<u8>, move secret: Vec<u8>, code: str) -> Server
+    needs { hearth.native.Sys } fails { hearth.native.CryptoError }
+{
+    let n = prime()
+    let g: Vec<u8> = [5]
+    let x = hash2(salt, hash2("$USER:", code))
+    let verifier = hearth.native.modexp(g, x, n)?
+    let k = hash2(n, pad(g))
+    let gb = hearth.native.modexp(g, secret, n)?
+    let public = hearth.native.modmuladd(k, verifier, gb, n)?
+    Server { salt: move salt, secret: move secret, verifier: move verifier, public: move public }
+}
+
+pub fn Server.salt(s: Server) -> Vec<u8> { s.salt.clone() }
+
+pub fn Server.public(s: Server) -> Vec<u8> { s.public.clone() }
+
+/// Checks the controller's proof. Fails when the setup code was wrong or `client` is unsafe.
+pub fn Server.agree(s: Server, client: [u8], proof: [u8]) -> Agreed
+    needs { hearth.native.Sys } fails { hearth.native.CryptoError }
+{
+    if client.len() > SIZE { fail hearth.native.CryptoError {} }
+    let n = prime()
+    let a = pad(client)
+    let one: Vec<u8> = [1]
+    let zero: Vec<u8> = [0]
+    // A public key that is a multiple of N would make the shared key predictable.
+    let reduced = hearth.native.modmuladd(a, one, zero, n)?
+    if !(reduced.any { b => b != 0 }) { fail hearth.native.CryptoError {} }
+
+    let u = hash2(a, s.public)
+    let vu = hearth.native.modexp(s.verifier, u, n)?
+    let base = hearth.native.modmuladd(a, vu, zero, n)?
+    let shared = hearth.native.modexp(base, s.secret, n)?
+    let key = std.crypto.sha512(shared).to_vec()
+
+    let g: Vec<u8> = [5]
+    let hn = std.crypto.sha512(n)
+    let hg = std.crypto.sha512(g)
+    let mixed: Vec<u8> = []
+    for i in 0..hn.len() { mixed.push(hn[i] ^ hg[i]) }
+    let h = std.crypto.Sha512.new()
+    h.update(mixed)
+    h.update(std.crypto.sha512(USER))
+    h.update(s.salt)
+    h.update(a)
+    h.update(s.public)
+    h.update(key)
+    let expected = h.finish()
+    if !same(expected, proof) { fail hearth.native.CryptoError {} }
+
+    let reply = std.crypto.Sha512.new()
+    reply.update(a)
+    reply.update(expected)
+    reply.update(key)
+    Agreed { key: move key, proof: reply.finish().to_vec() }
+}
+
+/// Compares without stopping at the first difference.
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a[i] ^ b[i]) }
+    diff == 0
+}

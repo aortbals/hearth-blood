@@ -1,0 +1,154 @@
+namespace hearth.pairing
+
+priv struct Phone { id: str, seed: Vec<u8>, bridge_key: Vec<u8> }
+
+priv fn bridge() -> Identity {
+    let seed: Vec<u8> = Vec.filled(32, 11)
+    Identity { id: "AA:BB:CC:DD:EE:FF", seed: hearth.hex.encode(seed), code: "031-45-154", controllers: [] }
+}
+
+priv fn message(state: u8) -> hearth.tlv.Writer {
+    let w = hearth.tlv.Writer.new()
+    w.put_byte(hearth.tlv.STATE, state)
+    w
+}
+
+/// Runs all of pair-setup as an iPhone would. Fails if the bridge refuses any step.
+priv fn pair(mut s: Setup, mut who: Identity, code: str) -> Phone
+    needs { hearth.native.Sys, std.sys.Random }
+    fails { hearth.native.CryptoError, std.NotFound, std.Malformed }
+{
+    let none: Vec<u8> = []
+    let m2 = hearth.tlv.parse(s.handle(mut who, 1, hearth.tlv.Writer.finish(message(1))).body)?
+    let secret: Vec<u8> = Vec.filled(32, 21)
+    let c = hearth.srp.client(secret, code, m2.get(hearth.tlv.SALT)?, m2.get(hearth.tlv.PUBLIC_KEY)?)?
+    let w3 = message(3)
+    w3.put(hearth.tlv.PUBLIC_KEY, c.public)
+    w3.put(hearth.tlv.PROOF, c.proof)
+    let m4 = hearth.tlv.parse(s.handle(mut who, 1, hearth.tlv.Writer.finish(move w3)).body)?
+    let _ = m4.get(hearth.tlv.PROOF)?
+
+    let seed: Vec<u8> = Vec.filled(32, 31)
+    let public = hearth.native.ed25519_public(seed)?
+    let id = "PHONE-1"
+    let key = hearth.native.hkdf_sha512(c.key, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")?
+    let x = hearth.native.hkdf_sha512(c.key, "Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info")?
+    let inner = hearth.tlv.Writer.new()
+    inner.put(hearth.tlv.IDENTIFIER, id)
+    inner.put(hearth.tlv.PUBLIC_KEY, public)
+    inner.put(hearth.tlv.SIGNATURE, hearth.native.ed25519_sign(seed, join(x, id, public))?)
+    let w5 = message(5)
+    w5.put(hearth.tlv.ENCRYPTED, hearth.native.seal(key, label_nonce("PS-Msg05"), none, hearth.tlv.Writer.finish(move inner))?)
+    let m6 = hearth.tlv.parse(s.handle(mut who, 1, hearth.tlv.Writer.finish(move w5)).body)?
+    let theirs = hearth.tlv.parse(hearth.native.open(key, label_nonce("PS-Msg06"), none, m6.get(hearth.tlv.ENCRYPTED)?)?)?
+    Phone { id, seed, bridge_key: theirs.get(hearth.tlv.PUBLIC_KEY)? }
+}
+
+/// Runs pair-verify and returns the shared secret the phone computed, with the bridge's outcome.
+priv fn verify(who: Identity, phone: Phone) -> (Vec<u8>, Reply)
+    needs { hearth.native.Sys, std.sys.Random }
+    fails { hearth.native.CryptoError, std.NotFound, std.Malformed }
+{
+    let none: Vec<u8> = []
+    let v = Verify.new()
+    let secret: Vec<u8> = Vec.filled(32, 41)
+    let ours = hearth.native.x25519_public(secret)?
+    let w1 = message(1)
+    w1.put(hearth.tlv.PUBLIC_KEY, ours)
+    let m2 = hearth.tlv.parse(v.handle(who, hearth.tlv.Writer.finish(move w1)).body)?
+    let theirs = m2.get(hearth.tlv.PUBLIC_KEY)?
+    let shared = hearth.native.x25519(secret, theirs)?
+    let key = hearth.native.hkdf_sha512(shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")?
+    let inner2 = hearth.tlv.parse(hearth.native.open(key, label_nonce("PV-Msg02"), none, m2.get(hearth.tlv.ENCRYPTED)?)?)?
+    if !hearth.native.ed25519_verify(phone.bridge_key, join(theirs, who.id, ours), inner2.get(hearth.tlv.SIGNATURE)?) {
+        fail hearth.native.CryptoError {}
+    }
+    let inner = hearth.tlv.Writer.new()
+    inner.put(hearth.tlv.IDENTIFIER, phone.id)
+    inner.put(hearth.tlv.SIGNATURE, hearth.native.ed25519_sign(phone.seed, join(ours, phone.id, theirs))?)
+    let w3 = message(3)
+    w3.put(hearth.tlv.ENCRYPTED, hearth.native.seal(key, label_nonce("PV-Msg03"), none, hearth.tlv.Writer.finish(move inner))?)
+    let reply = v.handle(who, hearth.tlv.Writer.finish(move w3))
+    (move shared, move reply)
+}
+
+priv fn error_of(r: Reply) -> u8 {
+    let m = hearth.tlv.parse(r.body) catch { std.Malformed { at: _ } => return 255 }
+    m.byte(hearth.tlv.ERROR) ?? 0
+}
+
+test "a phone with the code pairs, then verifies" {
+    provide { hearth.native.Sys, std.sys.Random.Live } {
+        let who = bridge()
+        let s = Setup.new()
+        let phone = pair(mut s, mut who, "031-45-154")?
+        assert who.controllers.len() == 1 && who.controllers[0].admin
+        let (shared, reply) = verify(who, phone)?
+        assert reply.outcome is .Verified { shared: theirs, controller } && theirs == shared && controller == "PHONE-1"
+    }
+}
+
+test "a wrong code pairs nothing" {
+    provide { hearth.native.Sys, std.sys.Random.Live } {
+        let who = bridge()
+        let s = Setup.new()
+        let phone: Option<Phone> = try pair(mut s, mut who, "031-45-155")
+        assert phone is .None
+        assert !who.paired()
+        assert s.attempts == 1
+    }
+}
+
+test "a stranger's key cannot verify" {
+    provide { hearth.native.Sys, std.sys.Random.Live } {
+        let who = bridge()
+        let s = Setup.new()
+        let phone = pair(mut s, mut who, "031-45-154")?
+        phone.seed = Vec.filled(32, 99)
+        let (_, reply) = verify(who, phone)?
+        assert error_of(reply) == ERR_AUTHENTICATION
+        assert !(reply.outcome is .Verified { .. })
+    }
+}
+
+test "a paired bridge refuses another pair-setup, and one setup blocks another" {
+    provide { hearth.native.Sys, std.sys.Random.Live } {
+        let who = bridge()
+        let s = Setup.new()
+        let first = hearth.tlv.Writer.finish(message(1))
+        assert error_of(s.handle(mut who, 1, first)) == 0
+        assert error_of(s.handle(mut who, 2, first)) == ERR_BUSY
+        s.reset()
+        let _ = pair(mut s, mut who, "031-45-154")?
+        assert error_of(s.handle(mut who, 2, first)) == ERR_UNAVAILABLE
+    }
+}
+
+test "skipping the proof step is refused" {
+    provide { hearth.native.Sys, std.sys.Random.Live } {
+        let who = bridge()
+        let s = Setup.new()
+        let _ = s.handle(mut who, 1, hearth.tlv.Writer.finish(message(1)))
+        let zero: Vec<u8> = Vec.filled(64, 0)
+        let w5 = message(5)
+        w5.put(hearth.tlv.ENCRYPTED, zero)
+        assert error_of(s.handle(mut who, 1, hearth.tlv.Writer.finish(move w5))) == ERR_AUTHENTICATION
+        assert !who.paired()
+    }
+}
+
+test "removing the last administrator unpairs, and a guest cannot manage" {
+    let who = bridge()
+    who.controllers = [
+        Controller { id: "A", key: "00", admin: true },
+        Controller { id: "B", key: "01", admin: false },
+    ]
+    let w = message(1)
+    w.put_byte(hearth.tlv.METHOD, 4)
+    w.put(hearth.tlv.IDENTIFIER, "A")
+    let body = hearth.tlv.Writer.finish(move w)
+    assert error_of(manage(mut who, "B", body)) == ERR_AUTHENTICATION
+    assert who.controllers.len() == 2
+    assert error_of(manage(mut who, "A", body)) == 0
+    assert !who.paired()
+}

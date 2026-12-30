@@ -1,0 +1,65 @@
+/// The encrypted transport used after pair-verify. Each direction has its own key and a counter
+/// for a nonce; data travels in frames of at most 1024 bytes, each authenticated with its length.
+namespace hearth.session
+
+const MAX_FRAME: u64 = 1024
+
+pub struct Session {
+    priv read_key: Vec<u8>
+    priv write_key: Vec<u8>
+    priv read_count: u64 = 0
+    priv write_count: u64 = 0
+}
+
+/// Derives both directions from the shared secret of pair-verify, from the accessory's side.
+pub fn Session.new(shared: [u8]) -> Session needs { hearth.native.Sys } fails { hearth.native.CryptoError } {
+    Session {
+        read_key: hearth.native.hkdf_sha512(shared, "Control-Salt", "Control-Write-Encryption-Key")?
+        write_key: hearth.native.hkdf_sha512(shared, "Control-Salt", "Control-Read-Encryption-Key")?
+    }
+}
+
+/// Stands in until a connection has verified. Never used to encrypt.
+pub fn Session.none() -> Session { Session { read_key: [], write_key: [] } }
+
+priv fn nonce(count: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_le(0)
+    b.push_u64_le(count)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Session.seal(mut s: Session, plain: [u8], mut out: std.bytes.Bytes)
+    needs { hearth.native.Sys } fails { hearth.native.CryptoError }
+{
+    let at: u64 = 0
+    while at < plain.len() {
+        let n = std.num.min(plain.len() - at, MAX_FRAME)
+        let size: Vec<u8> = [(n & 255).to_u8(), (n >> 8).to_u8()]
+        let sealed = hearth.native.seal(s.write_key, nonce(s.write_count), size, plain[at..at + n])?
+        s.write_count += 1
+        out.push_bytes(size)
+        out.push_bytes(sealed)
+        at += n
+    }
+}
+
+/// Decrypts every whole frame at the front of `input` onto `out` and returns how many bytes it
+/// used. A partial frame stays for the next read. A frame that fails to authenticate ends the
+/// session: the caller must close the connection.
+pub fn Session.open(mut s: Session, input: [u8], mut out: std.bytes.Bytes) -> u64
+    needs { hearth.native.Sys } fails { hearth.native.CryptoError }
+{
+    let at: u64 = 0
+    while input.len() - at >= 2 {
+        let n = input[at].to_u64() + (input[at + 1].to_u64() << 8)
+        if n > MAX_FRAME { fail hearth.native.CryptoError {} }
+        let end = at + 2 + n + 16
+        if end > input.len() { break }
+        let plain = hearth.native.open(s.read_key, nonce(s.read_count), input[at..at + 2], input[at + 2..end])?
+        s.read_count += 1
+        out.push_bytes(plain)
+        at = end
+    }
+    at
+}

@@ -1,0 +1,116 @@
+/// TLV8, the tag-length-value encoding of HomeKit's pairing messages. A value longer than 255
+/// bytes is split into consecutive items with the same tag.
+namespace hearth.tlv
+
+pub const METHOD: u8 = 0
+pub const IDENTIFIER: u8 = 1
+pub const SALT: u8 = 2
+pub const PUBLIC_KEY: u8 = 3
+pub const PROOF: u8 = 4
+pub const ENCRYPTED: u8 = 5
+pub const STATE: u8 = 6
+pub const ERROR: u8 = 7
+pub const SIGNATURE: u8 = 10
+pub const PERMISSIONS: u8 = 11
+pub const SEPARATOR: u8 = 255
+
+pub struct Item {
+    pub tag: u8
+    pub value: Vec<u8>
+}
+
+pub struct Message { priv items: Vec<Item> }
+
+pub fn parse(bytes: [u8]) -> Message fails { std.Malformed } {
+    let items: Vec<Item> = []
+    let at: u64 = 0
+    // Only a full 255-byte item continues into the next one with the same tag.
+    let open = false
+    while at < bytes.len() {
+        if at + 2 > bytes.len() { fail std.Malformed { at } }
+        let tag = bytes[at]
+        let len = bytes[at + 1].to_u64()
+        let end = at + 2 + len
+        if end > bytes.len() { fail std.Malformed { at } }
+        let last = items.len()
+        if open && last > 0 && items[last - 1].tag == tag {
+            items[last - 1].value.push_bytes(bytes[at + 2..end])
+        } else {
+            items.push(Item { tag, value: bytes[at + 2..end].to_vec() })
+        }
+        open = len == 255
+        at = end
+    }
+    Message { items }
+}
+
+/// The first value with `tag`.
+pub fn Message.get(m: Message, tag: u8) -> Vec<u8> fails { std.NotFound } {
+    for item in m.items {
+        if item.tag == tag { return item.value.clone() }
+    }
+    fail std.NotFound {}
+}
+
+/// A one-byte value such as a state, method or permission.
+pub fn Message.byte(m: Message, tag: u8) -> u8 fails { std.NotFound } {
+    let v = m.get(tag)?
+    if v.len() != 1 { fail std.NotFound {} }
+    v[0]
+}
+
+pub struct Writer { priv out: std.bytes.Bytes }
+
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new() } }
+
+pub fn Writer.put(mut w: Writer, tag: u8, value: [u8]) {
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(value.len() - at, 255)
+        w.out.push_byte(tag)
+        w.out.push_byte(n.to_u8())
+        w.out.push_bytes(value[at..at + n])
+        at += n
+        if n < 255 || at == value.len() { break }
+    }
+}
+
+pub fn Writer.put_byte(mut w: Writer, tag: u8, value: u8) {
+    w.out.push_byte(tag)
+    w.out.push_byte(1)
+    w.out.push_byte(value)
+}
+
+/// Divides the entries of a list.
+pub fn Writer.separate(mut w: Writer) {
+    w.out.push_byte(SEPARATOR)
+    w.out.push_byte(0)
+}
+
+pub fn Writer.finish(move w: Writer) -> Vec<u8> { std.bytes.Bytes.into_vec(move w.out) }
+
+test "a long value splits and joins" {
+    let long: Vec<u8> = Vec.filled(600, 7)
+    let w = Writer.new()
+    w.put_byte(STATE, 2)
+    w.put(PUBLIC_KEY, long)
+    let bytes = Writer.finish(move w)
+    assert bytes.len() == 3 + 600 + 6
+    let m = parse(bytes)?
+    assert m.byte(STATE)? == 2
+    assert m.get(PUBLIC_KEY)? == long
+}
+
+test "a truncated item is refused, not read past" {
+    let short: Vec<u8> = [6, 5, 1]
+    assert (try parse(short)).is_err()
+    let lone: Vec<u8> = [6]
+    assert (try parse(lone)).is_err()
+}
+
+test "arbitrary bytes never trap" (seed: u64, mut random: std.Tape) {
+    let bytes: Vec<u8> = []
+    for _ in 0..random.pick(80) { bytes.push(random.draw<u8>()) }
+    let _ = try parse(bytes)
+    assert true
+}

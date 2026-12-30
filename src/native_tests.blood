@@ -1,0 +1,61 @@
+namespace hearth.native
+
+priv fn hex(s: str) -> Vec<u8> { hearth.hex.decode(s) ?? [] }
+
+test "x25519 matches RFC 7748 section 6.1" {
+    provide { Sys } {
+        let a = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        let b = hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        let pa = x25519_public(a)?
+        let pb = x25519_public(b)?
+        assert hearth.hex.encode(pa) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        assert x25519(a, pb)? == x25519(b, pa)?
+        assert hearth.hex.encode(x25519(a, pb)?) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    }
+}
+
+test "x25519 refuses a peer key that forces a zero secret" {
+    provide { Sys } {
+        let zero: Vec<u8> = Vec.filled(32, 0)
+        let mine: Vec<u8> = Vec.filled(32, 9)
+        assert (try x25519(mine, zero)).is_err()
+    }
+}
+
+test "ed25519 matches RFC 8032 test 1" {
+    provide { Sys } {
+        let seed = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        let empty: Vec<u8> = []
+        let key = ed25519_public(seed)?
+        assert hearth.hex.encode(key) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        let sig = ed25519_sign(seed, empty)?
+        assert hearth.hex.encode(sig) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        assert ed25519_verify(key, empty, sig)
+        assert !ed25519_verify(key, "x", sig)
+    }
+}
+
+test "chacha20-poly1305 matches RFC 8439 section 2.8.2" {
+    provide { Sys } {
+        let key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+        let nonce = hex("070000004041424344454647")
+        let aad = hex("50515253c0c1c2c3c4c5c6c7")
+        let plain = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+        let sealed = seal(key, nonce, aad, plain)?
+        assert hearth.hex.encode(sealed.view_of()[114..]) == "1ae10b594f09e26a7e902ecbd0600691"
+        assert open(key, nonce, aad, sealed)? == std.bytes.of_str(plain)
+        sealed[3] ^= 1
+        assert (try open(key, nonce, aad, sealed)).is_err()
+    }
+}
+
+test "an empty message seals to just its tag" {
+    provide { Sys } {
+        let key: Vec<u8> = Vec.filled(32, 1)
+        let nonce: Vec<u8> = Vec.filled(12, 2)
+        let empty: Vec<u8> = []
+        let sealed = seal(key, nonce, empty, empty)?
+        assert sealed.len() == 16
+        assert open(key, nonce, empty, sealed)?.len() == 0
+    }
+}

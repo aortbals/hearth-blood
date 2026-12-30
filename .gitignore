@@ -1,0 +1,8 @@
+/hearth
+/build/
+/.blood/
+/config.json
+*-state.json
+.DS_Store
+/test/node_modules/
+/dist/

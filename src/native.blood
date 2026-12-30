@@ -1,0 +1,151 @@
+/// The boundary to `native/hearth_native.c`. Nothing outside this file touches C: callers use the
+/// typed functions below, which size every buffer before crossing.
+namespace hearth.native
+
+/// A cryptographic operation refused its input or failed to authenticate it.
+@derive(Copy, Eq)
+pub struct CryptoError {}
+
+pub shareable extern service Sys {
+    priv fn hkdf(ikm: [u8], salt: [u8], info: [u8], mut out: [u8]) -> i32 = "hearth_hkdf_sha512"
+    priv fn x_public(secret: [u8], mut out: [u8]) -> i32 = "hearth_x25519_public"
+    priv fn x_shared(secret: [u8], peer: [u8], mut out: [u8]) -> i32 = "hearth_x25519"
+    priv fn ed_public(seed: [u8], mut out: [u8]) -> i32 = "hearth_ed25519_public"
+    priv fn ed_sign(seed: [u8], message: [u8], mut out: [u8]) -> i32 = "hearth_ed25519_sign"
+    priv fn ed_verify(key: [u8], message: [u8], signature: [u8]) -> i32 = "hearth_ed25519_verify"
+    priv fn seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "hearth_chacha_seal"
+    priv fn open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "hearth_chacha_open"
+    priv fn modexp(base: [u8], exp: [u8], modulus: [u8], mut out: [u8]) -> i32 = "hearth_modexp"
+    priv fn modmuladd(a: [u8], b: [u8], c: [u8], modulus: [u8], mut out: [u8]) -> i32 = "hearth_modmuladd"
+    priv fn multicast_address(mut out: [u8]) -> i32 = "hearth_multicast_address"
+    priv fn multicast_socket(address: [u8]) -> i32 = "hearth_multicast_socket"
+    priv fn https(host: [u8], port: u16, ca: [u8], request: [u8], timeout_ms: u32, mut out: [u8]) -> i64 = "hearth_https"
+}
+
+priv fn done(code: i32, move out: Vec<u8>) -> Vec<u8> fails { CryptoError } {
+    if code != 0 { fail CryptoError {} }
+    out
+}
+
+pub fn hkdf_sha512(ikm: [u8], salt: str, info: str) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(32, 0)
+    let code = Sys.hkdf(ikm, salt, info, mut out)
+    done(code, move out)?
+}
+
+pub fn x25519_public(secret: [u8]) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(32, 0)
+    let code = Sys.x_public(secret, mut out)
+    done(code, move out)?
+}
+
+pub fn x25519(secret: [u8], peer: [u8]) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(32, 0)
+    let code = Sys.x_shared(secret, peer, mut out)
+    done(code, move out)?
+}
+
+pub fn ed25519_public(seed: [u8]) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(32, 0)
+    let code = Sys.ed_public(seed, mut out)
+    done(code, move out)?
+}
+
+pub fn ed25519_sign(seed: [u8], message: [u8]) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(64, 0)
+    let code = Sys.ed_sign(seed, message, mut out)
+    done(code, move out)?
+}
+
+pub fn ed25519_verify(key: [u8], message: [u8], signature: [u8]) -> bool needs { Sys } {
+    Sys.ed_verify(key, message, signature) == 0
+}
+
+/// Ciphertext followed by its 16-byte tag.
+pub fn seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(plain.len() + 16, 0)
+    let code = Sys.seal(key, nonce, aad, plain, mut out)
+    done(code, move out)?
+}
+
+pub fn open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    if sealed.len() < 16 { fail CryptoError {} }
+    let out: Vec<u8> = Vec.filled(sealed.len() - 16, 0)
+    let code = Sys.open(key, nonce, aad, sealed, mut out)
+    done(code, move out)?
+}
+
+/// `base ^ exp mod modulus`, padded to the modulus.
+pub fn modexp(base: [u8], exp: [u8], modulus: [u8]) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(modulus.len(), 0)
+    let code = Sys.modexp(base, exp, modulus, mut out)
+    done(code, move out)?
+}
+
+/// `(a * b + c) mod modulus`, padded to the modulus.
+pub fn modmuladd(a: [u8], b: [u8], c: [u8], modulus: [u8]) -> Vec<u8> needs { Sys } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(modulus.len(), 0)
+    let code = Sys.modmuladd(a, b, c, modulus, mut out)
+    done(code, move out)?
+}
+
+/// Why an HTTPS exchange produced no response.
+@derive(Copy, Eq)
+pub enum NetError {
+    Dns
+    Connect
+    Tls
+    Certificate
+    Timeout
+    TooBig
+    CaFile
+    Io
+}
+
+pub fn NetError.text(e: NetError) -> str {
+    match e {
+        .Dns => "host name lookup failed",
+        .Connect => "could not connect",
+        .Tls => "TLS handshake failed",
+        .Certificate => "server certificate was not trusted",
+        .Timeout => "timed out",
+        .TooBig => "response was too large",
+        .CaFile => "could not read the CA certificate file",
+        .Io => "connection was lost",
+    }
+}
+
+const MAX_RESPONSE: u64 = 262_144
+
+/// Sends `request` to `host:port` over verified TLS and returns everything the server sent.
+/// The request must ask for `Connection: close`. Blocks for up to `timeout_ms`.
+pub fn https(host: str, port: u16, ca_file: str, request: [u8], timeout_ms: u32) -> Vec<u8> needs { Sys } fails { NetError } {
+    let out: Vec<u8> = Vec.filled(MAX_RESPONSE, 0)
+    let n = Sys.https(host, port, ca_file, request, timeout_ms, mut out)
+    if n < 0 {
+        fail match n {
+            -10 => NetError.Dns,
+            -11 => NetError.Connect,
+            -12 => NetError.Tls,
+            -13 => NetError.Certificate,
+            -15 => NetError.Timeout,
+            -16 => NetError.TooBig,
+            -17 => NetError.CaFile,
+            _ => NetError.Io,
+        }
+    }
+    out.truncate(n.to_u64())
+    out
+}
+
+/// The IPv4 address other devices on the network reach this machine by, if it has one now.
+pub fn multicast_address() -> Option<Vec<u8>> needs { Sys } {
+    let out: Vec<u8> = Vec.filled(4, 0)
+    if Sys.multicast_address(mut out) == 0 { .Some(move out) } else { .None }
+}
+
+/// A non-blocking multicast DNS socket on the interface with `address`.
+pub fn multicast_socket(address: [u8]) -> Option<i32> needs { Sys } {
+    let fd = Sys.multicast_socket(address)
+    if fd >= 0 { .Some(fd) } else { .None }
+}

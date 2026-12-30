@@ -1,0 +1,350 @@
+/// HomeKit pairing: pair-setup (once per home, with the setup code), pair-verify (every
+/// connection) and the list of controllers allowed in. No sockets: bytes in, bytes out.
+namespace hearth.pairing
+
+/// Failed setup attempts allowed before the bridge refuses more until it restarts.
+const MAX_ATTEMPTS: u64 = 100
+
+const ERR_UNKNOWN: u8 = 1
+const ERR_AUTHENTICATION: u8 = 2
+const ERR_MAX_TRIES: u8 = 5
+const ERR_UNAVAILABLE: u8 = 6
+const ERR_BUSY: u8 = 7
+
+@derive(std.Json)
+pub struct Controller {
+    pub id: str
+    pub key: str
+    pub admin: bool
+}
+
+/// The bridge's long-term identity and who has paired with it.
+@derive(std.Json)
+pub struct Identity {
+    /// Formatted like a MAC address, unique to this bridge.
+    pub id: str
+    /// The Ed25519 seed, in hex.
+    pub seed: str
+    /// `XXX-XX-XXX`.
+    pub code: str
+    pub controllers: Vec<Controller>
+}
+
+pub fn Identity.paired(i: Identity) -> bool { i.controllers.len() > 0 }
+
+pub fn Identity.find(i: Identity, id: str) -> Option<Controller> {
+    for c in i.controllers {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Codes HomeKit forbids because they are guessable.
+pub fn weak_code(code: str) -> bool {
+    let first = code.byte(0)
+    let same = true
+    for i in 0..code.len() {
+        if code.byte(i) != '-' && code.byte(i) != first { same = false }
+    }
+    same || code == "123-45-678" || code == "876-54-321"
+}
+
+pub fn new_identity() -> Identity needs { std.sys.Random } fails { std.os.Errno } {
+    let id = ""
+    for b in std.sys.Random.bytes(6)? {
+        if id.len() > 0 { id.push(":") }
+        let one: Vec<u8> = [b]
+        id.push(std.text.ascii_upper_str(hearth.hex.encode(one)))
+    }
+    Identity {
+        id: move id
+        seed: hearth.hex.encode(std.sys.Random.bytes(32)?)
+        code: new_code()?
+        controllers: []
+    }
+}
+
+priv fn new_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let code = ""
+        while code.len() < 10 {
+            if code.len() == 3 || code.len() == 6 { code.push("-") }
+            let b = std.sys.Random.bytes(1)?[0]
+            // Taking only 0..250 keeps the ten digits equally likely.
+            if b < 250 { code.push("${b % 10}") }
+        }
+        if !weak_code(code) { break code }
+    }
+}
+
+/// What a message did besides produce its reply.
+pub enum Outcome {
+    Continue
+    /// The controller list changed and must be saved before replying.
+    Changed
+    /// Pair-verify finished: later bytes on this connection use this shared secret.
+    Verified { shared: Vec<u8>, controller: str }
+}
+
+pub struct Reply {
+    pub body: Vec<u8>
+    pub outcome: Outcome
+}
+
+priv fn refuse(state: u8, code: u8) -> Reply {
+    let w = hearth.tlv.Writer.new()
+    w.put_byte(hearth.tlv.STATE, state)
+    w.put_byte(hearth.tlv.ERROR, code)
+    Reply { body: hearth.tlv.Writer.finish(move w), outcome: .Continue }
+}
+
+priv fn label_nonce(label: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(4, 0)
+    for i in 0..label.len() { out.push(label.byte(i)) }
+    out
+}
+
+priv fn join(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- pair-setup ----------------------------------------------------------------------------
+
+/// One pair-setup in progress. HomeKit allows a single one at a time across the whole bridge, so
+/// the bridge owns this and clears it when its connection closes.
+pub struct Setup {
+    priv srp: Option<hearth.srp.Server>
+    priv key: Vec<u8>
+    priv attempts: u64
+    pub owner: Option<u64>
+}
+
+pub fn Setup.new() -> Setup { Setup { srp: .None, key: [], attempts: 0, owner: .None } }
+
+/// Forgets an exchange but not the count of failed attempts.
+pub fn Setup.reset(mut s: Setup) {
+    s.srp = .None
+    s.key = []
+    s.owner = .None
+}
+
+/// Handles one `POST /pair-setup` body from connection `conn`.
+pub fn Setup.handle(mut s: Setup, mut who: Identity, conn: u64, body: [u8]) -> Reply
+    needs { hearth.native.Sys, std.sys.Random }
+{
+    let m = hearth.tlv.parse(body) catch { std.Malformed { at: _ } => return refuse(2, ERR_UNKNOWN) }
+    let state = m.byte(hearth.tlv.STATE) ?? 0
+    if state == 1 {
+        if who.paired() { return refuse(2, ERR_UNAVAILABLE) }
+        if s.attempts >= MAX_ATTEMPTS { return refuse(2, ERR_MAX_TRIES) }
+        if s.owner is .Some(o) && o != conn { return refuse(2, ERR_BUSY) }
+        return s.start(who, conn) catch { _ => refuse(2, ERR_UNKNOWN) }
+    }
+    if !(s.owner is .Some(o) && o == conn) { return refuse(state + 1, ERR_UNKNOWN) }
+    if state == 3 {
+        return s.prove(m) catch {
+            _ => {
+                s.reset()
+                s.attempts += 1
+                refuse(4, ERR_AUTHENTICATION)
+            }
+        }
+    }
+    if state == 5 {
+        let done = s.exchange(mut who, m) catch { _ => refuse(6, ERR_AUTHENTICATION) }
+        s.reset()
+        return done
+    }
+    refuse(2, ERR_UNKNOWN)
+}
+
+priv fn Setup.start(mut s: Setup, who: Identity, conn: u64) -> Reply
+    needs { hearth.native.Sys, std.sys.Random } fails { hearth.native.CryptoError, std.os.Errno }
+{
+    let srp = hearth.srp.Server.new(std.sys.Random.bytes(16)?, std.sys.Random.bytes(32)?, who.code)?
+    let w = hearth.tlv.Writer.new()
+    w.put_byte(hearth.tlv.STATE, 2)
+    w.put(hearth.tlv.PUBLIC_KEY, srp.public())
+    w.put(hearth.tlv.SALT, srp.salt())
+    s.srp = .Some(move srp)
+    s.key = []
+    s.owner = .Some(conn)
+    Reply { body: hearth.tlv.Writer.finish(move w), outcome: .Continue }
+}
+
+priv fn Setup.prove(mut s: Setup, m: hearth.tlv.Message) -> Reply
+    needs { hearth.native.Sys } fails { hearth.native.CryptoError, std.NotFound }
+{
+    let .Some(srp) = s.srp else { fail std.NotFound {} }
+    let agreed = srp.agree(m.get(hearth.tlv.PUBLIC_KEY)?, m.get(hearth.tlv.PROOF)?)?
+    let w = hearth.tlv.Writer.new()
+    w.put_byte(hearth.tlv.STATE, 4)
+    w.put(hearth.tlv.PROOF, agreed.proof)
+    s.key = agreed.key.clone()
+    Reply { body: hearth.tlv.Writer.finish(move w), outcome: .Continue }
+}
+
+priv fn Setup.exchange(mut s: Setup, mut who: Identity, m: hearth.tlv.Message) -> Reply
+    needs { hearth.native.Sys } fails { hearth.native.CryptoError, std.NotFound, std.Malformed }
+{
+    // An empty key means the proof step never succeeded on this exchange.
+    if s.key.len() == 0 { fail std.NotFound {} }
+    let none: Vec<u8> = []
+    let key = hearth.native.hkdf_sha512(s.key, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")?
+    let inner = hearth.tlv.parse(hearth.native.open(key, label_nonce("PS-Msg05"), none, m.get(hearth.tlv.ENCRYPTED)?)?)?
+    let id = inner.get(hearth.tlv.IDENTIFIER)?
+    let ltpk = inner.get(hearth.tlv.PUBLIC_KEY)?
+    let proof_x = hearth.native.hkdf_sha512(s.key, "Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info")?
+    if !hearth.native.ed25519_verify(ltpk, join(proof_x, id, ltpk), inner.get(hearth.tlv.SIGNATURE)?) {
+        fail hearth.native.CryptoError {}
+    }
+
+    let seed = hearth.hex.decode(who.seed)?
+    let public = hearth.native.ed25519_public(seed)?
+    let mine_x = hearth.native.hkdf_sha512(s.key, "Pair-Setup-Accessory-Sign-Salt", "Pair-Setup-Accessory-Sign-Info")?
+    let w = hearth.tlv.Writer.new()
+    w.put(hearth.tlv.IDENTIFIER, who.id)
+    w.put(hearth.tlv.PUBLIC_KEY, public)
+    w.put(hearth.tlv.SIGNATURE, hearth.native.ed25519_sign(seed, join(mine_x, who.id, public))?)
+    let sealed = hearth.native.seal(key, label_nonce("PS-Msg06"), none, hearth.tlv.Writer.finish(move w))?
+
+    who.controllers.push(Controller {
+        id: std.text.from_utf8_slice(id)?
+        key: hearth.hex.encode(ltpk)
+        admin: true
+    })
+    let out = hearth.tlv.Writer.new()
+    out.put_byte(hearth.tlv.STATE, 6)
+    out.put(hearth.tlv.ENCRYPTED, sealed)
+    Reply { body: hearth.tlv.Writer.finish(move out), outcome: .Changed }
+}
+
+// ---- pair-verify ---------------------------------------------------------------------------
+
+/// One connection's pair-verify.
+pub struct Verify {
+    priv shared: Vec<u8>
+    priv key: Vec<u8>
+    priv ours: Vec<u8>
+    priv theirs: Vec<u8>
+}
+
+pub fn Verify.new() -> Verify { Verify { shared: [], key: [], ours: [], theirs: [] } }
+
+/// Handles one `POST /pair-verify` body.
+pub fn Verify.handle(mut v: Verify, who: Identity, body: [u8]) -> Reply
+    needs { hearth.native.Sys, std.sys.Random }
+{
+    let m = hearth.tlv.parse(body) catch { std.Malformed { at: _ } => return refuse(2, ERR_UNKNOWN) }
+    let state = m.byte(hearth.tlv.STATE) ?? 0
+    if state == 1 { return v.start(who, m) catch { _ => refuse(2, ERR_AUTHENTICATION) } }
+    if state == 3 {
+        let done = v.finish(who, m) catch { _ => refuse(4, ERR_AUTHENTICATION) }
+        v = Verify.new()
+        return done
+    }
+    refuse(2, ERR_UNKNOWN)
+}
+
+priv fn Verify.start(mut v: Verify, who: Identity, m: hearth.tlv.Message) -> Reply
+    needs { hearth.native.Sys, std.sys.Random }
+    fails { hearth.native.CryptoError, std.NotFound, std.Malformed, std.os.Errno }
+{
+    let theirs = m.get(hearth.tlv.PUBLIC_KEY)?
+    let secret = std.sys.Random.bytes(32)?
+    let ours = hearth.native.x25519_public(secret)?
+    let shared = hearth.native.x25519(secret, theirs)?
+    let key = hearth.native.hkdf_sha512(shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")?
+
+    let inner = hearth.tlv.Writer.new()
+    inner.put(hearth.tlv.IDENTIFIER, who.id)
+    inner.put(hearth.tlv.SIGNATURE, hearth.native.ed25519_sign(hearth.hex.decode(who.seed)?, join(ours, who.id, theirs))?)
+    let none: Vec<u8> = []
+    let sealed = hearth.native.seal(key, label_nonce("PV-Msg02"), none, hearth.tlv.Writer.finish(move inner))?
+
+    let w = hearth.tlv.Writer.new()
+    w.put_byte(hearth.tlv.STATE, 2)
+    w.put(hearth.tlv.PUBLIC_KEY, ours)
+    w.put(hearth.tlv.ENCRYPTED, sealed)
+    v = Verify { shared: move shared, key: move key, ours: move ours, theirs: move theirs }
+    Reply { body: hearth.tlv.Writer.finish(move w), outcome: .Continue }
+}
+
+priv fn Verify.finish(v: Verify, who: Identity, m: hearth.tlv.Message) -> Reply
+    needs { hearth.native.Sys } fails { hearth.native.CryptoError, std.NotFound, std.Malformed }
+{
+    if v.key.len() == 0 { fail std.NotFound {} }
+    let none: Vec<u8> = []
+    let inner = hearth.tlv.parse(hearth.native.open(v.key, label_nonce("PV-Msg03"), none, m.get(hearth.tlv.ENCRYPTED)?)?)?
+    let id = std.text.from_utf8_slice(inner.get(hearth.tlv.IDENTIFIER)?)?
+    let .Some(c) = who.find(id) else { fail std.NotFound {} }
+    if !hearth.native.ed25519_verify(hearth.hex.decode(c.key)?, join(v.theirs, id, v.ours), inner.get(hearth.tlv.SIGNATURE)?) {
+        fail hearth.native.CryptoError {}
+    }
+    let w = hearth.tlv.Writer.new()
+    w.put_byte(hearth.tlv.STATE, 4)
+    Reply { body: hearth.tlv.Writer.finish(move w), outcome: .Verified { shared: v.shared.clone(), controller: move id } }
+}
+
+// ---- /pairings -----------------------------------------------------------------------------
+
+/// Adds, removes or lists controllers for the already verified controller `caller`.
+pub fn manage(mut who: Identity, caller: str, body: [u8]) -> Reply {
+    if !(who.find(caller) is .Some(c) && c.admin) { return refuse(2, ERR_AUTHENTICATION) }
+    let m = hearth.tlv.parse(body) catch { std.Malformed { at: _ } => return refuse(2, ERR_UNKNOWN) }
+    let method = m.byte(hearth.tlv.METHOD) ?? 0
+    match method {
+        3 => add(mut who, m) catch { _ => refuse(2, ERR_UNKNOWN) },
+        4 => remove(mut who, m) catch { _ => refuse(2, ERR_UNKNOWN) },
+        5 => list(who) catch { _ => refuse(2, ERR_UNKNOWN) },
+        _ => refuse(2, ERR_UNKNOWN),
+    }
+}
+
+priv fn ok_reply(move outcome: Outcome) -> Reply {
+    let w = hearth.tlv.Writer.new()
+    w.put_byte(hearth.tlv.STATE, 2)
+    Reply { body: hearth.tlv.Writer.finish(move w), outcome: move outcome }
+}
+
+priv fn add(mut who: Identity, m: hearth.tlv.Message) -> Reply fails { std.NotFound, std.Malformed } {
+    let id = std.text.from_utf8_slice(m.get(hearth.tlv.IDENTIFIER)?)?
+    let key = m.get(hearth.tlv.PUBLIC_KEY)?
+    if key.len() != 32 { fail std.NotFound {} }
+    let admin = m.byte(hearth.tlv.PERMISSIONS)? == 1
+    let text = hearth.hex.encode(key)
+    for i in 0..who.controllers.len() {
+        if who.controllers[i].id == id {
+            // A known controller may change its permission, never its key.
+            if who.controllers[i].key != text { return refuse(2, ERR_UNKNOWN) }
+            who.controllers[i].admin = admin
+            return ok_reply(.Changed)
+        }
+    }
+    who.controllers.push(Controller { id: move id, key: move text, admin })
+    ok_reply(.Changed)
+}
+
+priv fn remove(mut who: Identity, m: hearth.tlv.Message) -> Reply fails { std.NotFound, std.Malformed } {
+    let id = std.text.from_utf8_slice(m.get(hearth.tlv.IDENTIFIER)?)?
+    who.controllers.retain { c => c.id != id }
+    // Without an administrator nobody could manage the bridge, so it returns to unpaired.
+    if !(who.controllers.any { c => c.admin }) { who.controllers = [] }
+    ok_reply(.Changed)
+}
+
+priv fn list(who: Identity) -> Reply fails { std.Malformed } {
+    let w = hearth.tlv.Writer.new()
+    w.put_byte(hearth.tlv.STATE, 2)
+    for i in 0..who.controllers.len() {
+        if i > 0 { w.separate() }
+        w.put(hearth.tlv.IDENTIFIER, who.controllers[i].id)
+        w.put(hearth.tlv.PUBLIC_KEY, hearth.hex.decode(who.controllers[i].key)?)
+        w.put_byte(hearth.tlv.PERMISSIONS, if who.controllers[i].admin { 1 } else { 0 })
+    }
+    Reply { body: hearth.tlv.Writer.finish(move w), outcome: .Continue }
+}

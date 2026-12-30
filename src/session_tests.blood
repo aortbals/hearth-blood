@@ -1,0 +1,41 @@
+namespace hearth.session
+
+/// The controller's view of the same session.
+priv fn controller(shared: [u8]) -> Session needs { hearth.native.Sys } fails { hearth.native.CryptoError } {
+    let s = Session.new(shared)?
+    Session { read_key: s.write_key.clone(), write_key: s.read_key.clone() }
+}
+
+test "a sealed message opens on the other side, whole or in pieces" {
+    provide { hearth.native.Sys } {
+        let shared: Vec<u8> = Vec.filled(32, 3)
+        let here = Session.new(shared)?
+        let there = controller(shared)?
+        let plain: Vec<u8> = Vec.filled(2500, 65)
+        let wire = std.bytes.Bytes.new()
+        here.seal(plain, mut wire)?
+        assert wire.len() == 2500 + 3 * 18
+
+        let got = std.bytes.Bytes.new()
+        let first = there.open(wire.view_of()[0..1500], mut got)?
+        assert first == 1024 + 18
+        let rest = there.open(wire.view_of()[first..], mut got)?
+        assert first + rest == wire.len()
+        assert std.bytes.Bytes.into_vec(move got) == plain
+    }
+}
+
+test "a changed byte ends the session" {
+    provide { hearth.native.Sys } {
+        let shared: Vec<u8> = Vec.filled(32, 3)
+        let here = Session.new(shared)?
+        let there = controller(shared)?
+        let wire = std.bytes.Bytes.new()
+        here.seal("hello", mut wire)?
+        let bad = std.bytes.Bytes.into_vec(move wire)
+        bad[4] ^= 1
+        let got = std.bytes.Bytes.new()
+        assert (try there.open(bad, mut got)).is_err()
+        assert got.len() == 0
+    }
+}

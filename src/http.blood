@@ -1,0 +1,222 @@
+/// HTTP/1.1, both ways: requests from HomeKit controllers, and the [[Http]] service plugins use to
+/// call out over TLS.
+namespace hearth.http
+
+const MAX_HEAD: u64 = 8192
+const MAX_BODY: u64 = 65536
+
+// ---- From controllers ------------------------------------------------------------------------
+
+pub struct Incoming {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub body: Vec<u8>
+    /// How many bytes of input this request took.
+    pub used: u64
+}
+
+pub enum Parsed {
+    Partial
+    Bad
+    Whole { request: Incoming }
+}
+
+/// Reads one request from the front of `bytes`.
+pub fn parse(bytes: [u8]) -> Parsed {
+    let end = std.bytes.find(bytes, 0, bytes.len(), "\r\n\r\n")
+    if end == bytes.len() { return if bytes.len() > MAX_HEAD { .Bad } else { .Partial } }
+    if end > MAX_HEAD { return .Bad }
+    let head = std.text.from_utf8_slice(bytes[0..end]) catch { std.Malformed { at: _ } => return .Bad }
+    let lines = std.text.split(head, "\r\n")
+    let words = std.text.split(lines[0], " ")
+    if words.len() != 3 { return .Bad }
+    let length: u64 = match header(head, "content-length") {
+        .None => 0,
+        .Some(text) => try { std.text.parse_u64(text)? } catch { _ => return .Bad },
+    }
+    if length > MAX_BODY { return .Bad }
+    let used = end + 4 + length
+    if used > bytes.len() { return .Partial }
+    let target = std.text.split(words[1], "?")
+    .Whole {
+        request: Incoming {
+            method: words[0].clone()
+            path: target[0].clone()
+            query: if target.len() > 1 { target[1].clone() } else { "" }
+            body: bytes[end + 4..used].to_vec()
+            used
+        }
+    }
+}
+
+/// A header's value from the text before the blank line. `name` is lowercase.
+priv fn header(head: str, name: str) -> Option<str> {
+    for line in std.text.split(head, "\r\n") {
+        let pair: Option<std.text.Pair> = try { line.split_once(":")? }
+        if pair is .Some(p) && std.text.ascii_lower_str(p.before) == name { return .Some(p.after.trim()) }
+    }
+    .None
+}
+
+/// One `key=value` from a query string.
+pub fn query_value(query: str, key: str) -> Option<str> {
+    for part in std.text.split(query, "&") {
+        let at = std.text.find(part, "=") catch { std.NotFound {} => continue }
+        if part[0..at] == key { return .Some(part[at + 1..].clone()) }
+    }
+    .None
+}
+
+// ---- To the world ----------------------------------------------------------------------------
+
+pub struct Header { pub name: str, pub value: str }
+
+pub struct Request {
+    pub method: str
+    /// `https://host[:port]/path`.
+    pub url: str
+    pub headers: Vec<Header>
+    /// Sent as JSON unless empty.
+    pub body: str = ""
+}
+
+pub struct Response { pub status: u64, pub body: str }
+
+/// Nothing usable came back.
+pub struct HttpError { pub why: str }
+
+/// Calls to HTTPS servers. This is all the network a plugin gets.
+pub service Http {
+    fn send(r: Request) -> Response fails { HttpError }
+}
+
+const TIMEOUT_MS: u32 = 20_000
+
+/// Real calls, trusting the certificates in `ca_file`. One connection per call: a poll twice a
+/// minute gains nothing from keeping one open, and there is no stale connection to recover.
+pub layer Http.Live(move ca_file: str): Http needs { hearth.native.Sys } {
+    fn send(r: Request) -> Response fails { HttpError } {
+        let to = target(r.url)?
+        let out = "${r.method} ${to.path} HTTP/1.1\r\nHost: ${to.host}\r\nConnection: close\r\nAccept: application/json\r\n"
+        for h in r.headers {
+            // A line break would let a value add headers of its own.
+            if std.text.contains(h.value, "\r") || std.text.contains(h.value, "\n") {
+                fail HttpError { why: "header ${h.name} has a line break" }
+            }
+            out.push("${h.name}: ${h.value}\r\n")
+        }
+        if r.body.len() > 0 { out.push("Content-Type: application/json\r\n") }
+        if r.body.len() > 0 || r.method != "GET" { out.push("Content-Length: ${r.body.len()}\r\n") }
+        out.push("\r\n")
+        out.push(r.body)
+        let raw = hearth.native.https(to.host, to.port, ca_file, out, TIMEOUT_MS) catch {
+            e => fail HttpError { why: "${to.host}: ${e.text()}" }
+        }
+        response(raw) catch { std.Malformed { at: _ } => fail HttpError { why: "${to.host}: the response was damaged or cut short" } }
+    }
+}
+
+priv struct Target { host: str, port: u16, path: str }
+
+priv fn target(url: str) -> Target fails { HttpError } {
+    let rest = std.text.strip_prefix(url, "https://") catch { std.NotFound {} => fail HttpError { why: "only https:// addresses are allowed" } }
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
+    if std.text.contains(path, " ") || std.text.contains(path, "\r") || std.text.contains(path, "\n") {
+        fail HttpError { why: "the address has a space or line break" }
+    }
+    let place = rest[0..slash].clone()
+    let colon = std.text.find(place, ":") ?? place.len()
+    let port: u16 = 443
+    if colon < place.len() {
+        let n = try { std.text.parse_u64(place[colon + 1..])? } catch { _ => 0 }
+        if n == 0 || n > 65535 { fail HttpError { why: "the address has a bad port" } }
+        port = n.to_u16()
+    }
+    Target { host: place[0..colon].clone(), port, path: move path }
+}
+
+/// Reads a whole response, checking that the body is as long as the server said.
+priv fn response(raw: [u8]) -> Response fails { std.Malformed } {
+    let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+    if end == raw.len() { fail std.Malformed { at: end } }
+    let head = std.text.from_utf8_slice(raw[0..end])?
+    let words = std.text.split(std.text.split(head, "\r\n")[0], " ")
+    if words.len() < 2 || !std.text.starts_with(words[0], "HTTP/1.") { fail std.Malformed { at: 0 } }
+    let status = number(words[1])?
+    let body = raw[end + 4..]
+    if header(head, "transfer-encoding") is .Some(coding) && std.text.ascii_lower_str(coding) == "chunked" {
+        return Response { status, body: std.text.from_utf8_slice(unchunk(body)?)? }
+    }
+    if header(head, "content-length") is .Some(text) {
+        let n = number(text)?
+        if n > body.len() { fail std.Malformed { at: raw.len() } }
+        return Response { status, body: std.text.from_utf8_slice(body[0..n])? }
+    }
+    Response { status, body: std.text.from_utf8_slice(body)? }
+}
+
+priv fn number(text: str) -> u64 fails { std.Malformed } {
+    try { std.text.parse_u64(text)? } catch { _ => fail std.Malformed { at: 0 } }
+}
+
+priv fn unchunk(body: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let at: u64 = 0
+    loop {
+        let line = std.bytes.find(body, at, body.len(), "\r\n")
+        if line == body.len() || line == at || line - at > 32 { fail std.Malformed { at } }
+        let size: u64 = 0
+        for i in at..line {
+            if body[i] == ';' { break }
+            let d = std.num.min(hex_digit(body[i])?.to_u64(), 15)
+            size = size * 16 + d
+            if size > body.len() { fail std.Malformed { at } }
+        }
+        at = line + 2
+        if size == 0 { break }
+        if at + size + 2 > body.len() { fail std.Malformed { at } }
+        out.push_bytes(body[at..at + size])
+        at += size + 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hex_digit(c: u8) -> u8 fails { std.Malformed } {
+    let pair = hearth.hex.decode(std.text.from_utf8_slice(['0', c])?)?
+    pair[0]
+}
+
+test "a request arrives in pieces" {
+    let text = "PUT /characteristics?a=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbodyGET"
+    let bytes = std.bytes.of_str(text)
+    assert parse(bytes.view_of()[0..20]) is .Partial
+    assert parse(bytes.view_of()[0..bytes.len() - 5]) is .Partial
+    assert parse(bytes) is .Whole { request } && request.path == "/characteristics" && request.query == "a=1" && request.body.len() == 4 && request.used == bytes.len() - 3
+}
+
+test "an oversized or malformed request is refused" {
+    assert parse("GET /x HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n") is .Bad
+    assert parse("GET /x HTTP/1.1\r\nContent-Length: -1\r\n\r\n") is .Bad
+    assert parse("nonsense\r\n\r\n") is .Bad
+    let long: Vec<u8> = Vec.filled(9000, 65)
+    assert parse(long) is .Bad
+}
+
+test "responses are read by length, by chunks, or refused when cut short" {
+    let plain = response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")?
+    assert plain.status == 200 && plain.body == "hi"
+    let chunked = response("HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA;x=1\r\n0123456789\r\n0\r\n\r\n")?
+    assert chunked.status == 201 && chunked.body == "abc0123456789"
+    assert (try response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")).is_err()
+    assert (try response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab")).is_err()
+}
+
+test "a request from arbitrary bytes never traps" (seed: u64, mut random: std.Tape) {
+    let bytes: Vec<u8> = std.bytes.of_str("GET / HTTP/1.1\r\nContent-Length:")
+    for _ in 0..random.pick(60) { bytes.push(random.draw<u8>()) }
+    let _ = parse(bytes)
+    let _ = try response(bytes)
+    assert true
+}

@@ -1,0 +1,308 @@
+/// Everything HomeKit can see: which accessories exist, their identifiers and current values.
+/// No sockets and no clock, so all of it can be tested directly.
+namespace hearth.database
+
+@derive(Copy, Eq)
+pub struct Id { pub aid: u64, pub iid: u64 }
+
+/// HAP status codes.
+pub const OK: i64 = 0
+pub const UNREACHABLE: i64 = -70402
+pub const READ_ONLY: i64 = -70404
+pub const WRITE_ONLY: i64 = -70405
+pub const NO_EVENTS: i64 = -70406
+pub const NOT_FOUND: i64 = -70409
+pub const INVALID: i64 = -70410
+
+const BRIDGE: u64 = 1
+
+/// The identifier HomeKit knows an accessory by. Kept for good, even after the accessory goes.
+@derive(std.Json)
+pub struct Known { pub plugin: str, pub id: str, pub aid: u64 }
+
+pub struct Entry {
+    priv aid: u64
+    priv plugin: u64
+    priv accessory: hearth.plugin.Accessory
+}
+
+pub struct Database {
+    priv entries: Vec<Entry>
+    priv online: Vec<bool>
+    priv known: Vec<Known>
+    priv names: Vec<str>
+}
+
+/// `names` are the plugins, whose position is their number everywhere else.
+pub fn Database.new(move name: str, move serial: str, move names: Vec<str>, move known: Vec<Known>) -> Database {
+    let online: Vec<bool> = Vec.filled(names.len(), false)
+    let services: Vec<hearth.plugin.Service> = [
+        hearth.plugin.Service { slot: 99, kind: .ProtocolInformation, characteristics: [hearth.plugin.Characteristic.text(.Version, "1.1.0")] },
+    ]
+    let bridge = hearth.plugin.Accessory { id: "bridge", name, manufacturer: "Hearth", model: "Bridge", serial, services }
+    Database {
+        entries: [Entry { aid: BRIDGE, plugin: names.len(), accessory: with_information(move bridge) }]
+        online: move online
+        known: move known
+        names: move names
+    }
+}
+
+priv fn with_information(move a: hearth.plugin.Accessory) -> hearth.plugin.Accessory {
+    let information = hearth.plugin.Service {
+        slot: 0
+        kind: .AccessoryInformation
+        characteristics: [
+            hearth.plugin.Characteristic.bool(.Identify, false),
+            hearth.plugin.Characteristic.text(.Manufacturer, a.manufacturer.clone()),
+            hearth.plugin.Characteristic.text(.Model, a.model.clone()),
+            hearth.plugin.Characteristic.text(.Name, a.name.clone()),
+            hearth.plugin.Characteristic.text(.SerialNumber, a.serial.clone()),
+            hearth.plugin.Characteristic.text(.FirmwareRevision, a.firmware.clone()),
+        ]
+    }
+    let all: Vec<hearth.plugin.Service> = [move information]
+    all.append_move(move a.services)
+    a.services = move all
+    a
+}
+
+priv fn service_iid(slot: u64) -> u64 { slot * 100 + 1 }
+
+priv fn iid(slot: u64, kind: hearth.plugin.Kind) -> u64 { service_iid(slot) + kind.spec().number }
+
+pub fn Database.known(d: Database) -> Vec<Known> { d.known.clone() }
+
+/// Whether `plugin` has ever had accessories.
+pub fn Database.has_known(d: Database, plugin: u64) -> bool { d.known.any { k => k.plugin == d.names[plugin] } }
+
+priv fn Database.aid_for(mut d: Database, plugin: u64, id: str) -> u64 {
+    let next = BRIDGE
+    for k in d.known {
+        if k.plugin == d.names[plugin] && k.id == id { return k.aid }
+        next = std.num.max(next, k.aid)
+    }
+    next += 1
+    d.known.push(Known { plugin: d.names[plugin].clone(), id: id.clone(), aid: next })
+    next
+}
+
+/// Replaces what `plugin` provides and returns the values that changed.
+pub fn Database.update(mut d: Database, plugin: u64, move accessories: Vec<hearth.plugin.Accessory>) -> Vec<Id> {
+    let changed: Vec<Id> = []
+    let fresh: Vec<Entry> = []
+    for a in accessories {
+        let aid = d.aid_for(plugin, a.id)
+        fresh.push(Entry { aid, plugin, accessory: with_information(a.clone()) })
+    }
+    for e in fresh {
+        if !d.online[plugin] || d.was_reachable(e.aid) != e.accessory.reachable {
+            // Coming back or going away touches every value.
+            append_readable(e, mut changed)
+            continue
+        }
+        for s in e.accessory.services {
+            for c in s.characteristics {
+                let id = Id { aid: e.aid, iid: iid(s.slot, c.kind) }
+                if d.value(id) is .Some(old) && old != c.value { changed.push(id) }
+            }
+        }
+    }
+    d.online[plugin] = true
+    d.entries.retain { e => e.plugin != plugin }
+    d.entries.append_move(move fresh)
+    changed
+}
+
+priv fn Database.was_reachable(d: Database, aid: u64) -> bool {
+    d.entries.any { e => e.aid == aid && e.accessory.reachable }
+}
+
+priv fn append_readable(e: Entry, mut out: Vec<Id>) {
+    for s in e.accessory.services {
+        if s.slot != 0 {
+            for c in s.characteristics { out.push(Id { aid: e.aid, iid: iid(s.slot, c.kind) }) }
+        }
+    }
+}
+
+/// Marks what `plugin` provides as out of reach. Its accessories stay, showing "No Response".
+pub fn Database.offline(mut d: Database, plugin: u64) { d.online[plugin] = false }
+
+priv fn Database.reachable(d: Database, entry: u64) -> bool {
+    let plugin = d.entries[entry].plugin
+    d.entries[entry].accessory.reachable && (plugin >= d.online.len() || d.online[plugin])
+}
+
+priv fn Database.find(d: Database, id: Id) -> Option<(u64, u64, u64)> {
+    for i in 0..d.entries.len() {
+        if d.entries[i].aid != id.aid { continue }
+        for j in 0..d.entries[i].accessory.services.len() {
+            let slot = d.entries[i].accessory.services[j].slot
+            for k in 0..d.entries[i].accessory.services[j].characteristics.len() {
+                if iid(slot, d.entries[i].accessory.services[j].characteristics[k].kind) == id.iid { return .Some((i, j, k)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Database.value(d: Database, id: Id) -> Option<hearth.plugin.Value> {
+    let .Some((i, j, k)) = d.find(id) else { return .None }
+    .Some(d.entries[i].accessory.services[j].characteristics[k].value.clone())
+}
+
+/// The value, or the status that says why there is none.
+pub fn Database.read(d: Database, id: Id) -> std.Result<hearth.plugin.Value, i64> {
+    let .Some((i, j, k)) = d.find(id) else { return .Err(NOT_FOUND) }
+    if !d.entries[i].accessory.services[j].characteristics[k].kind.spec().read { return .Err(WRITE_ONLY) }
+    if d.entries[i].accessory.services[j].slot != 0 && !d.reachable(i) { return .Err(UNREACHABLE) }
+    .Ok(d.entries[i].accessory.services[j].characteristics[k].value.clone())
+}
+
+/// Whether a controller may subscribe to `id`.
+pub fn Database.watchable(d: Database, id: Id) -> i64 {
+    let .Some((i, j, k)) = d.find(id) else { return NOT_FOUND }
+    let s = d.entries[i].accessory.services[j].characteristics[k].kind.spec()
+    if s.read && d.entries[i].accessory.services[j].slot != 0 { OK } else { NO_EVENTS }
+}
+
+pub enum Written {
+    Refused { status: i64 }
+    /// Accepted, with nothing to do.
+    Ignored
+    Pass { plugin: u64, write: hearth.plugin.Write }
+}
+
+/// Checks a value from a controller and, if it is good, shows it at once and returns the write for
+/// its plugin.
+pub fn Database.write(mut d: Database, id: Id, json: std.json.Value) -> Written {
+    let .Some((i, j, k)) = d.find(id) else { return .Refused { status: NOT_FOUND } }
+    let kind = d.entries[i].accessory.services[j].characteristics[k].kind
+    let s = kind.spec()
+    if !s.write { return .Refused { status: READ_ONLY } }
+    if kind == hearth.plugin.Kind.Identify { return .Ignored }
+    let plugin = d.entries[i].plugin
+    if !d.reachable(i) { return .Refused { status: UNREACHABLE } }
+    let .Some(value) = accept(d.entries[i].accessory.services[j].characteristics[k], json) else {
+        return .Refused { status: INVALID }
+    }
+    d.entries[i].accessory.services[j].characteristics[k].value = value.clone()
+    let write = hearth.plugin.Write { accessory: d.entries[i].accessory.id.clone(), slot: d.entries[i].accessory.services[j].slot, kind, value: move value }
+    .Pass { plugin, write: move write }
+}
+
+/// Converts JSON to the characteristic's type, or `None` if it is the wrong type or out of range.
+/// Controllers send booleans as `true` or `1`.
+priv fn accept(c: hearth.plugin.Characteristic, json: std.json.Value) -> Option<hearth.plugin.Value> {
+    let x: f64 = if json.as_bool() is .Some(on) {
+        if on { 1.0 } else { 0.0 }
+    } else if json.as_f64() is .Some(n) {
+        n
+    } else {
+        return .None
+    }
+    if !std.f64.is_finite(x) { return .None }
+    let s = c.kind.spec()
+    match s.format {
+        .Bool => if x == 0.0 || x == 1.0 { .Some(.Bool { on: x == 1.0 }) } else { .None },
+        .UInt8 => {
+            let n = x.to_i64()
+            if n.to_f64() != x || n < 0 || n > s.top { return .None }
+            if c.only.len() > 0 && !(c.only.any { v => v == n }) { return .None }
+            .Some(.Int { n })
+        },
+        .Float => {
+            if c.range is .Some(r) && (x < r.min || x > r.max) { return .None }
+            .Some(.Float { x })
+        },
+        .Text => .None,
+    }
+}
+
+// ---- JSON ------------------------------------------------------------------------------------
+
+pub fn write_value(mut w: std.json.Writer, v: hearth.plugin.Value) {
+    match v {
+        .Bool { on } => w.bool(on),
+        .Int { n } => w.i64(n),
+        .Float { x } => w.f64(x),
+        .Text { s } => w.str(s),
+    }
+}
+
+/// Adds the type, permissions and limits of one characteristic to an open object.
+priv fn write_meta(mut w: std.json.Writer, c: hearth.plugin.Characteristic, information: bool) {
+    let s = c.kind.spec()
+    w.field_str("type", s.uuid)
+    w.key("perms")
+    w.begin_array()
+    if s.read { w.str("pr") }
+    if s.write { w.str("pw") }
+    if s.read && !information { w.str("ev") }
+    w.end_array()
+    w.field_str("format", match s.format { .Bool => "bool", .UInt8 => "uint8", .Float => "float", .Text => "string" })
+    if s.unit.len() > 0 { w.field_str("unit", s.unit) }
+    if s.format == hearth.plugin.Format.UInt8 {
+        w.field_i64("minValue", 0)
+        w.field_i64("maxValue", s.top)
+        w.field_i64("minStep", 1)
+    }
+    if c.range is .Some(r) {
+        w.field_f64("minValue", r.min)
+        w.field_f64("maxValue", r.max)
+        w.field_f64("minStep", r.step)
+    }
+    if c.only.len() > 0 {
+        w.key("valid-values")
+        w.begin_array()
+        for v in c.only { w.i64(v) }
+        w.end_array()
+    }
+}
+
+/// The `/accessories` document. Without `values` it is the shape alone, which HomeKit re-reads
+/// only when the advertised configuration number changes.
+pub fn Database.document(d: Database, values: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("accessories")
+    w.begin_array()
+    for e in d.entries {
+        w.begin_object()
+        w.field_u64("aid", e.aid)
+        w.key("services")
+        w.begin_array()
+        for s in e.accessory.services {
+            w.begin_object()
+            w.field_u64("iid", service_iid(s.slot))
+            w.field_str("type", s.kind.uuid())
+            if s.slot == 1 { w.field_bool("primary", true) }
+            w.key("characteristics")
+            w.begin_array()
+            for c in s.characteristics {
+                w.begin_object()
+                w.field_u64("iid", iid(s.slot, c.kind))
+                write_meta(mut w, c, s.slot == 0 || s.slot == 99)
+                if values && c.kind.spec().read {
+                    w.key("value")
+                    write_value(mut w, c.value)
+                }
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Adds the metadata a `/characteristics?meta=1` request asks for.
+pub fn Database.describe(d: Database, id: Id, mut w: std.json.Writer) {
+    let .Some((i, j, k)) = d.find(id) else { return }
+    write_meta(mut w, d.entries[i].accessory.services[j].characteristics[k], d.entries[i].accessory.services[j].slot == 0)
+}

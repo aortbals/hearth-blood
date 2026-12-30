@@ -1,0 +1,130 @@
+/// Runs one plugin on its own thread: polls it, hands it writes and reports what it says.
+namespace hearth.host
+
+/// Between polls while all is well.
+const POLL_MS: u64 = 30_000
+/// After a write, time for the device's service to catch up before believing a poll again.
+const SETTLE_MS: u64 = 10_000
+/// Writes this close together become one call, so a dragged slider sends its last position.
+const GATHER_MS: u64 = 300
+const MAX_BACKOFF_MS: u64 = 300_000
+/// Failed polls in a row before the accessories show "No Response".
+const PATIENCE: u64 = 4
+
+/// Work for a plugin. `number` counts up from 1.
+pub struct Command { pub number: u64, pub writes: Vec<hearth.plugin.Write> }
+
+pub struct Report {
+    pub plugin: u64
+    /// The last command this takes into account.
+    pub number: u64
+    /// `None` when the plugin has been failing for a while.
+    pub accessories: Option<Vec<hearth.plugin.Accessory>>
+}
+
+/// Runs until `commands` closes.
+pub fn run(plugin: u64, name: str, commands: std.sync.Channel<Command>, reports: std.sync.Channel<Report>, waker: std.sys.Waker)
+    needs { hearth.plugin.Plugin, std.sys.Clock, std.sys.Stdio }
+{
+    let last: Option<Vec<hearth.plugin.Accessory>> = .None
+    let failures: u64 = 0
+    let number: u64 = 0
+    let wait: u64 = 0
+    loop {
+        let writes: Vec<hearth.plugin.Write> = []
+        match commands.recv_timeout(wait * 1_000_000) {
+            .Ok(c) => {
+                number = c.number
+                merge(mut writes, c.writes)
+            },
+            .Err(.Timeout) => {},
+            .Err(.Closed) => break,
+        }
+        if writes.len() > 0 {
+            let until = std.sys.Clock.now() + GATHER_MS * 1_000_000
+            loop {
+                let now = std.sys.Clock.now()
+                if now >= until { break }
+                match commands.recv_timeout(until - now) {
+                    .Ok(c) => {
+                        number = c.number
+                        merge(mut writes, c.writes)
+                    },
+                    .Err(_) => break,
+                }
+            }
+            let result: Option<Vec<hearth.plugin.Accessory>> = try { .Some(hearth.plugin.Plugin.apply(writes)?) } catch {
+                hearth.plugin.Unavailable { why } => {
+                    std.sys.Stdio.eprintln("$name: change failed: $why")
+                    .None
+                },
+            }
+            if result is .Some(now) {
+                last = .Some(now.clone())
+                wait = SETTLE_MS
+            } else {
+                // Report the old values again so HomeKit takes back what it showed, then look.
+                wait = 2000
+            }
+            if last is .Some(accessories) {
+                let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()) })
+                waker.wake()
+            }
+            continue
+        }
+        let fresh: Option<Vec<hearth.plugin.Accessory>> = try { .Some(hearth.plugin.Plugin.refresh()?) } catch {
+            hearth.plugin.Unavailable { why } => {
+                std.sys.Stdio.eprintln("$name: $why")
+                .None
+            },
+        }
+        if fresh is .Some(accessories) {
+            if failures > 0 { std.sys.Stdio.eprintln("$name: working again") }
+            failures = 0
+            wait = POLL_MS
+            last = .Some(accessories.clone())
+            let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()) })
+            waker.wake()
+        } else {
+            failures += 1
+            wait = backoff(failures)
+            if failures == PATIENCE {
+                let _ = reports.send(Report { plugin, number, accessories: .None })
+                waker.wake()
+            }
+        }
+    }
+}
+
+/// 30 s, 1 min, 2 min, 4 min, then every 5 min.
+priv fn backoff(failures: u64) -> u64 {
+    std.num.min(POLL_MS << std.num.min(failures - 1, 8), MAX_BACKOFF_MS)
+}
+
+/// Adds `more`, keeping only the newest write to each characteristic.
+priv fn merge(mut writes: Vec<hearth.plugin.Write>, more: Vec<hearth.plugin.Write>) {
+    for w in more {
+        writes.retain { old => old.accessory != w.accessory || old.slot != w.slot || old.kind != w.kind }
+        writes.push(w.clone())
+    }
+}
+
+test "only the newest write to a characteristic is kept" {
+    let writes: Vec<hearth.plugin.Write> = []
+    let w = hearth.plugin.Write { accessory: "a", slot: 1, kind: .Active, value: .Int { n: 0 } }
+    let later = w.clone()
+    later.value = .Int { n: 1 }
+    let other = w.clone()
+    other.slot = 2
+    merge(mut writes, [w.clone(), other.clone()])
+    merge(mut writes, [later.clone()])
+    assert writes.len() == 2
+    assert writes[1].value == hearth.plugin.Value.Int { n: 1 }
+}
+
+test "retries slow down to every five minutes" {
+    assert backoff(1) == 30_000
+    assert backoff(3) == 120_000
+    assert backoff(5) == 300_000
+    assert backoff(5000) == 300_000
+}

@@ -1,0 +1,56 @@
+namespace hearth.database
+
+priv fn lamp(id: str, on: bool) -> hearth.plugin.Accessory {
+    hearth.plugin.Accessory {
+        id: id.clone(), name: "Lamp", manufacturer: "Test", model: "Test", serial: id.clone()
+        services: [hearth.plugin.Service { slot: 1, kind: .Switch, characteristics: [hearth.plugin.Characteristic.bool(.On, on)] }]
+    }
+}
+
+const ON: u64 = 109
+
+test "identifiers stay with their accessory, whatever comes and goes" {
+    let d = Database.new("Hearth", "x", ["p"], [])
+    let _ = d.update(0, [lamp("a", false), lamp("b", false)])
+    assert d.read(Id { aid: 3, iid: ON }) is .Ok(_)
+    let _ = d.update(0, [lamp("b", true)])
+    assert d.read(Id { aid: 2, iid: ON }) == std.Result.Err(NOT_FOUND)
+    assert d.read(Id { aid: 3, iid: ON }) == std.Result.Ok(hearth.plugin.Value.Bool { on: true })
+    let _ = d.update(0, [lamp("c", false), lamp("a", true)])
+    assert d.read(Id { aid: 2, iid: ON }) == std.Result.Ok(hearth.plugin.Value.Bool { on: true })
+    assert d.read(Id { aid: 4, iid: ON }) is .Ok(_)
+    let later = Database.new("Hearth", "x", ["p"], d.known())
+    let _ = later.update(0, [lamp("a", true)])
+    assert later.read(Id { aid: 2, iid: ON }) is .Ok(_)
+}
+
+test "only changed values are reported" {
+    let d = Database.new("Hearth", "x", ["p"], [])
+    let _ = d.update(0, [lamp("a", false), lamp("b", false)])
+    assert d.update(0, [lamp("a", false), lamp("b", false)]).len() == 0
+    assert d.update(0, [lamp("a", false), lamp("b", true)]) == [Id { aid: 3, iid: ON }]
+}
+
+test "a failing plugin's accessories stay but cannot be used, then return" {
+    let d = Database.new("Hearth", "x", ["p"], [])
+    let _ = d.update(0, [lamp("a", false)])
+    let shape = d.document(false)
+    d.offline(0)
+    let id = Id { aid: 2, iid: ON }
+    assert d.read(id) == std.Result.Err(UNREACHABLE)
+    assert d.write(id, std.json.Value.Bool { value: true }) is .Refused { status } && status == UNREACHABLE
+    assert d.document(false) == shape
+    assert d.update(0, [lamp("a", false)]) == [id]
+    assert d.read(id) is .Ok(_)
+}
+
+test "values of the wrong type are refused" {
+    let d = Database.new("Hearth", "x", ["p"], [])
+    let _ = d.update(0, [lamp("a", false)])
+    let id = Id { aid: 2, iid: ON }
+    assert d.write(id, std.json.Value.from_i64(2)) is .Refused { .. }
+    assert d.write(id, std.json.Value.Null) is .Refused { .. }
+    assert d.write(id, std.json.Value.Str { value: "true" }) is .Refused { .. }
+    assert d.write(id, std.json.Value.from_i64(1)) is .Pass { .. }
+    assert d.write(Id { aid: 2, iid: 5 }, std.json.Value.from_i64(1)) is .Refused { status } && status == READ_ONLY
+}

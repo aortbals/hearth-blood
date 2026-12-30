@@ -1,0 +1,196 @@
+/// The plugin API.
+///
+/// A plugin is a layer of [[Plugin]]: `refresh` answers "what is there, and in what state?" and
+/// `apply` carries out changes. The host does everything else: HomeKit identifiers, pairing,
+/// encryption, change events, scheduling, back-off and merging rapid writes. It runs each plugin on
+/// its own thread and never calls it twice at once, so a slow plugin delays only itself.
+///
+/// A plugin can reach only what its layer `needs`. One that talks to a cloud needs `Http` and
+/// perhaps `Clock`, and the compiler refuses it the file system, sockets and other plugins.
+namespace hearth.plugin
+
+pub service Plugin {
+    /// Every accessory with its current values. An accessory left out is removed from HomeKit
+    /// together with its room and automations, so when in doubt, fail: the last answer stands.
+    fn refresh() -> Vec<Accessory> fails { Unavailable }
+    /// Carries out `writes`, at most one per characteristic, already checked against their ranges.
+    /// Answers every accessory as it should now stand.
+    fn apply(writes: Vec<Write>) -> Vec<Accessory> fails { Unavailable }
+}
+
+/// The device or its service cannot be used now. `why` goes to the log, so keep secrets out of it.
+pub struct Unavailable { pub why: str }
+
+@derive(Eq)
+pub enum Value {
+    Bool { on: bool }
+    Int { n: i64 }
+    Float { x: f64 }
+    Text { s: str }
+}
+
+/// A device as HomeKit shows it.
+pub struct Accessory {
+    /// Names this device for good, such as its serial number. HomeKit's record of it hangs on this.
+    pub id: str
+    pub name: str
+    pub manufacturer: str
+    pub model: str
+    pub serial: str
+    pub firmware: str = "1.0"
+    /// `false` shows "No Response", for a device that is known but cannot be reached.
+    pub reachable: bool = true
+    pub services: Vec<Service>
+}
+
+pub struct Service {
+    /// From 1 to 98, unique in the accessory. Never renumber: HomeKit remembers it.
+    pub slot: u64
+    pub kind: ServiceKind
+    pub characteristics: Vec<Characteristic>
+}
+
+pub struct Characteristic {
+    pub kind: Kind
+    pub value: Value
+    pub range: Option<Range>
+    pub only: Vec<i64>
+}
+
+@derive(Copy, Eq)
+pub struct Range { pub min: f64, pub max: f64, pub step: f64 }
+
+/// HomeKit asks for `kind` in service `slot` of `accessory` to become `value`.
+pub struct Write {
+    pub accessory: str
+    pub slot: u64
+    pub kind: Kind
+    pub value: Value
+}
+
+pub fn Characteristic.bool(kind: Kind, on: bool) -> Characteristic {
+    Characteristic { kind, value: .Bool { on }, range: .None, only: [] }
+}
+
+pub fn Characteristic.int(kind: Kind, n: i64) -> Characteristic {
+    Characteristic { kind, value: .Int { n }, range: .None, only: [] }
+}
+
+pub fn Characteristic.float(kind: Kind, x: f64) -> Characteristic {
+    Characteristic { kind, value: .Float { x }, range: .None, only: [] }
+}
+
+pub fn Characteristic.text(kind: Kind, move s: str) -> Characteristic {
+    Characteristic { kind, value: .Text { s: move s }, range: .None, only: [] }
+}
+
+/// Limits a number. The value is moved inside, since HomeKit rejects one that is not.
+pub fn Characteristic.within(move c: Characteristic, min: f64, max: f64, step: f64) -> Characteristic {
+    if c.value is .Float { x } { c.value = .Float { x: std.f64.min(std.f64.max(x, min), max) } }
+    c.range = .Some(Range { min, max, step })
+    c
+}
+
+/// Offers only some of an enumerated characteristic's values.
+pub fn Characteristic.only(move c: Characteristic, move values: Vec<i64>) -> Characteristic {
+    c.only = move values
+    c
+}
+
+/// The number in a value: 0 or 1 for a boolean, 0 for text.
+pub fn Value.number(v: Value) -> f64 {
+    match v {
+        .Bool { on } => if on { 1.0 } else { 0.0 },
+        .Int { n } => n.to_f64(),
+        .Float { x } => x,
+        .Text { s: _ } => 0.0,
+    }
+}
+
+// ---- What HomeKit defines --------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ServiceKind {
+    AccessoryInformation
+    ProtocolInformation
+    HeaterCooler
+    Fan
+    TemperatureSensor
+    HumiditySensor
+    Switch
+}
+
+/// Apple's identifier for the service.
+pub fn ServiceKind.uuid(k: ServiceKind) -> str {
+    match k {
+        .AccessoryInformation => "3E",
+        .ProtocolInformation => "A2",
+        .HeaterCooler => "BC",
+        .Fan => "B7",
+        .TemperatureSensor => "8A",
+        .HumiditySensor => "82",
+        .Switch => "49",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Identify
+    Manufacturer
+    Model
+    Name
+    SerialNumber
+    FirmwareRevision
+    Version
+    On
+    Active
+    CurrentHeaterCoolerState
+    TargetHeaterCoolerState
+    CurrentTemperature
+    HeatingThreshold
+    CoolingThreshold
+    SwingMode
+    RotationSpeed
+    CurrentHumidity
+}
+
+@derive(Copy, Eq)
+pub enum Format { Bool, UInt8, Float, Text }
+
+pub struct Spec {
+    /// Places the characteristic among its service's identifiers. Unique, below 100, never reused.
+    pub number: u64
+    pub uuid: str
+    pub format: Format
+    pub read: bool
+    pub write: bool
+    pub unit: str
+    /// The largest value of an enumerated kind.
+    pub top: i64
+}
+
+priv fn spec(number: u64, move uuid: str, format: Format, write: bool, move unit: str, top: i64) -> Spec {
+    Spec { number, uuid: move uuid, format, read: true, write, unit, top }
+}
+
+pub fn Kind.spec(k: Kind) -> Spec {
+    match k {
+        .Identify => Spec { number: 1, uuid: "14", format: .Bool, read: false, write: true, unit: "", top: 1 },
+        .Manufacturer => spec(2, "20", .Text, false, "", 0),
+        .Model => spec(3, "21", .Text, false, "", 0),
+        .Name => spec(4, "23", .Text, false, "", 0),
+        .SerialNumber => spec(5, "30", .Text, false, "", 0),
+        .FirmwareRevision => spec(6, "52", .Text, false, "", 0),
+        .Version => spec(7, "37", .Text, false, "", 0),
+        .On => spec(8, "25", .Bool, true, "", 1),
+        .Active => spec(9, "B0", .UInt8, true, "", 1),
+        .CurrentHeaterCoolerState => spec(10, "B1", .UInt8, false, "", 3),
+        .TargetHeaterCoolerState => spec(11, "B2", .UInt8, true, "", 2),
+        .CurrentTemperature => spec(12, "11", .Float, false, "celsius", 0),
+        .HeatingThreshold => spec(13, "12", .Float, true, "celsius", 0),
+        .CoolingThreshold => spec(14, "D", .Float, true, "celsius", 0),
+        .SwingMode => spec(15, "B6", .UInt8, true, "", 1),
+        .RotationSpeed => spec(16, "29", .Float, true, "percentage", 0),
+        .CurrentHumidity => spec(17, "10", .Float, false, "percentage", 0),
+    }
+}

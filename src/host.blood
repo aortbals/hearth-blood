@@ -6,6 +6,8 @@ namespace hearth.host
 const RETRY_MS: u64 = 10_000
 /// After a write, time for the device's service to catch up before believing a read again.
 const SETTLE_MS: u64 = 10_000
+/// After a refused write, the same, but nothing has changed so it is short.
+const REFUSED_MS: u64 = 2_000
 /// Writes this close together become one call, so a dragged slider sends its last position.
 const GATHER_MS: u64 = 300
 const MAX_BACKOFF_MS: u64 = 300_000
@@ -31,28 +33,61 @@ pub struct Report {
     pub offline: bool = false
 }
 
+/// When to read a plugin's devices. It is told the time, so tests need not wait for any.
+priv struct Schedule {
+    /// When to read next, or `None` until asked.
+    due: Option<u64>
+    /// A change was just made, so reading now could bring back the value from before it.
+    settling: bool
+    /// Failed reads in a row.
+    failures: u64
+    /// Whether its accessories are known.
+    answered: bool
+}
+
+priv fn Schedule.new() -> Schedule { Schedule { due: .Some(0), settling: false, failures: 0, answered: false } }
+
+/// How long to wait for a command before reading.
+priv fn Schedule.nap(s: Schedule, now: u64) -> u64 { if s.due is .Some(at) { if at > now { at - now } else { 0 } } else { A_DAY } }
+
+/// A change was made, or refused. Either way, look at what came of it.
+priv fn Schedule.changed(mut s: Schedule, worked: bool, now: u64) {
+    if worked { s.answered = true }
+    s.settling = true
+    s.due = .Some(now + (if worked { SETTLE_MS } else { REFUSED_MS }) * 1_000_000)
+}
+
+/// The devices were read, or could not be.
+priv fn Schedule.looked(mut s: Schedule, worked: bool, now: u64) {
+    s.settling = false
+    if worked {
+        s.answered = true
+        s.failures = 0
+        s.due = .None
+        return
+    }
+    s.failures += 1
+    // Nothing works until the first answer, so that is worth waiting for.
+    s.due = if !s.answered || s.failures < GIVE_UP { .Some(now + backoff(s.failures) * 1_000_000) } else { .None }
+}
+
 /// Runs until `commands` closes.
 pub fn run(plugin: u64, name: str, commands: std.sync.Channel<Command>, reports: std.sync.Channel<Report>, waker: std.sys.Waker)
     needs { hearth.plugin.Plugin, std.sys.Clock, std.sys.Stdio }
 {
     let last: Option<Vec<hearth.plugin.Accessory>> = .None
-    let failures: u64 = 0
     let number: u64 = 0
-    // When to read next, or `None` until asked.
-    let due: Option<u64> = .Some(0)
-    // A change was just made, so reading now could bring back the value from before it.
-    let settling = false
+    let schedule = Schedule.new()
     loop {
-        let start = std.sys.Clock.now()
-        let nap = if due is .Some(at) { if at > start { at - start } else { 0 } } else { A_DAY }
+        let nap = schedule.nap(std.sys.Clock.now())
         let writes: Vec<hearth.plugin.Write> = []
         match commands.recv_timeout(nap) {
             .Ok(c) => {
                 number = c.number
                 merge(mut writes, c.writes)
-                if writes.len() == 0 && settling { continue }
+                if writes.len() == 0 && schedule.settling { continue }
             },
-            .Err(.Timeout) => if due is .None { continue },
+            .Err(.Timeout) => if schedule.due is .None { continue },
             .Err(.Closed) => break,
         }
         if writes.len() > 0 {
@@ -76,21 +111,15 @@ pub fn run(plugin: u64, name: str, commands: std.sync.Channel<Command>, reports:
                     .None
                 },
             }
-            if result is .Some(now) {
-                last = .Some(now.clone())
-                due = .Some(std.sys.Clock.now() + SETTLE_MS * 1_000_000)
-            } else {
-                // Report the old values again so HomeKit takes back what it showed, then look.
-                due = .Some(std.sys.Clock.now() + 2_000_000_000)
-            }
-            settling = true
+            if result is .Some(now) { last = .Some(now.clone()) }
+            schedule.changed(result is .Some(_), std.sys.Clock.now())
+            // After a refusal these are the old values, so HomeKit takes back what it showed.
             if last is .Some(accessories) {
-                let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()), problem: move problem, offline: result is .None && failures >= PATIENCE })
+                let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()), problem: move problem, offline: result is .None && schedule.failures >= PATIENCE })
                 waker.wake()
             }
             continue
         }
-        settling = false
         let problem = ""
         let fresh: Option<Vec<hearth.plugin.Accessory>> = try { .Some(hearth.plugin.Plugin.refresh()?) } catch {
             hearth.plugin.Unavailable { why } => {
@@ -99,22 +128,19 @@ pub fn run(plugin: u64, name: str, commands: std.sync.Channel<Command>, reports:
                 .None
             },
         }
+        let before = schedule.failures
+        schedule.looked(fresh is .Some(_), std.sys.Clock.now())
         if fresh is .Some(accessories) {
             if last is .None {
                 for a in accessories { std.sys.Stdio.eprintln("$name: found ${a.name} (${a.model})${if a.reachable { "" } else { ", offline" }}") }
-            } else if failures > 0 {
+            } else if before > 0 {
                 std.sys.Stdio.eprintln("$name: working again")
             }
-            failures = 0
-            due = .None
             last = .Some(accessories.clone())
             let _ = reports.send(Report { plugin, number, accessories: .Some(accessories.clone()) })
             waker.wake()
         } else {
-            failures += 1
-            // Nothing works until the first answer, so that is worth waiting for.
-            due = if last is .None || failures < GIVE_UP { .Some(std.sys.Clock.now() + backoff(failures) * 1_000_000) } else { .None }
-            let _ = reports.send(Report { plugin, number, accessories: .None, problem: move problem, offline: failures >= PATIENCE })
+            let _ = reports.send(Report { plugin, number, accessories: .None, problem: move problem, offline: schedule.failures >= PATIENCE })
             waker.wake()
         }
     }
@@ -158,4 +184,36 @@ test "retries slow down to every five minutes" {
     assert backoff(3) == 40_000
     assert backoff(6) == 300_000
     assert backoff(5000) == 300_000
+}
+
+test "after an answer nothing is read until someone asks" {
+    let s = Schedule.new()
+    assert s.nap(5) == 0
+    s.looked(true, 5)
+    assert s.due is .None && s.nap(5 + 7 * A_DAY) == A_DAY
+}
+
+test "a change is followed by one look, once the service has caught up" {
+    let s = Schedule.new()
+    s.looked(true, 0)
+    s.changed(true, 1_000_000_000)
+    assert s.settling && s.nap(1_000_000_000) == 10_000_000_000
+    assert s.nap(11_000_000_000) == 0
+    s.looked(true, 11_000_000_000)
+    assert !s.settling && s.due is .None
+    s.changed(false, 0)
+    assert s.nap(0) == 2_000_000_000
+}
+
+test "it keeps trying for a first answer, and otherwise gives up until asked" {
+    let fresh = Schedule.new()
+    for _ in 0..50 { fresh.looked(false, 0) }
+    assert fresh.nap(0) == MAX_BACKOFF_MS * 1_000_000
+    fresh.looked(true, 0)
+    assert fresh.due is .None && fresh.failures == 0
+
+    fresh.looked(false, 0)
+    assert fresh.nap(0) == RETRY_MS * 1_000_000
+    for _ in 1..GIVE_UP { fresh.looked(false, 0) }
+    assert fresh.due is .None
 }

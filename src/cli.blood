@@ -96,7 +96,7 @@ priv fn look(c: Call) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fai
     let until = std.sys.Clock.now() + 10_000_000_000
     let v = ask(c, "GET", "/api/status", "")?
     while list_of(v, "plugins").any({ p => bool_of(p, "checking") }) && std.sys.Clock.now() < until {
-        std.sys.Clock.sleep(std.time.millis(200))
+        std.sys.Clock.sleep(std.time.millis(20))
         v = ask(c, "GET", "/api/status?look=0", "")?
     }
     v
@@ -145,7 +145,7 @@ priv fn value_of(service: std.json.Value, uuid: str) -> Option<f64> {
 
 // ---- What people call things -----------------------------------------------------------------
 
-/// Settings by name. `mode` and `speed=auto` are handled apart.
+/// Settings by name. `mode` is handled apart.
 priv fn uuid_of(name: str) -> str {
     match name {
         "on" => "25",
@@ -199,28 +199,51 @@ priv fn said(n: std.json.Value) -> str {
     if kind == "D" { return "cool-to=${degrees(x)}" }
     if kind == "29" { return "speed=${tenth(x)}" }
     if kind == "B6" { return if x == 0.0 { "swing=off" } else { "swing=on" } }
-    if str_of(n, "service") == "B7" { return if x == 0.0 { "speed=auto" } else { "speed set by hand" } }
     if x == 0.0 { "off" } else { "on" }
 }
 
-priv fn describe(service: std.json.Value) -> str {
+/// The plugin's own words for a characteristic, if it has any.
+priv fn better(facts: Vec<std.json.Value>, uuid: str) -> Option<str> {
+    for f in facts {
+        if list_of(f, "covers").any({ c => (c.as_str() ?? "") == uuid }) { return .Some(std.text.ascii_lower_str(str_of(f, "text"))) }
+    }
+    .None
+}
+
+priv fn describe(service: std.json.Value, facts: Vec<std.json.Value>) -> str {
     let kind = str_of(service, "type")
     if kind == "BC" {
         let modes: Vec<str> = ["auto", "heat", "cool"]
         let on = (value_of(service, "B0") ?? 0.0) != 0.0
-        let out = "room ${degrees(value_of(service, "11") ?? 0.0)}, ${DOING[std.num.min((value_of(service, "B1") ?? 0.0).to_u64(), 3)]}, mode=${if on { modes[std.num.min((value_of(service, "B2") ?? 0.0).to_u64(), 2)].clone() } else { "off" }}"
+        let out = "room ${degrees(value_of(service, "11") ?? 0.0)}, ${better(facts, "B1") ?? DOING[std.num.min((value_of(service, "B1") ?? 0.0).to_u64(), 3)].clone()}, mode=${better(facts, "B2") ?? (if on { modes[std.num.min((value_of(service, "B2") ?? 0.0).to_u64(), 2)].clone() } else { "off" })}"
         if value_of(service, "12") is .Some(x) { out.push(", heat-to=${tenth(x)}C") }
         if value_of(service, "D") is .Some(x) { out.push(", cool-to=${tenth(x)}C") }
-        if value_of(service, "B6") is .Some(x) { out.push(", swing=${if x == 0.0 { "off" } else { "on" }}") }
+        if better(facts, "B6") is .Some(vane) { out.push(", vane=$vane") } else if value_of(service, "B6") is .Some(x) { out.push(", swing=${if x == 0.0 { "off" } else { "on" }}") }
         return out
     }
     if kind == "B7" {
-        return if (value_of(service, "B0") ?? 0.0) == 0.0 { "speed=auto" } else { "speed=${tenth(value_of(service, "29") ?? 0.0)}" }
+        let speed = better(facts, "29") ?? "${tenth(value_of(service, "29") ?? 0.0)}%"
+        return "${if (value_of(service, "B0") ?? 0.0) == 0.0 { "off" } else { "on" }}, speed=$speed"
     }
     if value_of(service, "25") is .Some(x) { return "on=${if x == 0.0 { "off" } else { "on" }}" }
     if value_of(service, "11") is .Some(x) { return degrees(x) }
     if value_of(service, "10") is .Some(x) { return "humidity ${tenth(x)}%" }
     ""
+}
+
+/// A device in words, a line for each service. What HomeKit has no place for ends the last one.
+priv fn lines(device: std.json.Value) -> Vec<str> {
+    let facts = list_of(device, "facts")
+    let out: Vec<str> = []
+    for s in list_of(device, "services") { out.push(describe(s, facts)) }
+    if out.len() == 0 { return out }
+    let last = out[out.len() - 1].clone()
+    for f in facts {
+        if list_of(f, "covers").len() == 0 { last.push(", ${std.text.ascii_lower_str(str_of(f, "label"))}=${std.text.ascii_lower_str(str_of(f, "text"))}") }
+    }
+    let at = out.len() - 1
+    out[at] = move last
+    out
 }
 
 /// Turns `mode=heat heat-to=70F` into the writes for `device`.
@@ -243,8 +266,6 @@ priv fn writes(device: std.json.Value, words: Vec<str>) -> str fails { Failed } 
                 "cool" => { wanted.push(("B0", 1.0)); wanted.push(("B2", 2.0)) },
                 _ => fail Failed { why: "mode is off, heat, cool or auto" },
             }
-        } else if key == "speed" && text == "auto" {
-            wanted.push(("B0", 0.0))
         } else {
             let uuid = uuid_of(key)
             if uuid.len() == 0 { fail Failed { why: "there is no setting called $key" } }
@@ -310,15 +331,15 @@ priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\
 /// Waits for Hearth to come back after a change that restarts it.
 priv fn settle(c: Call, answer: std.json.Value) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
     if !bool_of(answer, "restarting") { return }
-    std.sys.Clock.sleep(std.time.millis(1500))
-    let _ = await_up(c, 40)?
+    let _ = await_up(c)?
 }
 
-priv fn await_up(c: Call, tries: u64) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Failed } {
-    for _ in 0..tries {
+/// The old run stops listening as soon as it has answered, so whoever answers next is the new one.
+priv fn await_up(c: Call) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    for _ in 0..600 {
         let up: Option<std.json.Value> = try { ask(c, "GET", "/api/settings", "")? }
         if up is .Some(v) { return v.clone() }
-        std.sys.Clock.sleep(std.time.millis(250))
+        std.sys.Clock.sleep(std.time.millis(20))
     }
     fail Failed { why: "Hearth has not come back; look at its log" }
 }
@@ -341,8 +362,8 @@ priv fn plugin_named(settings: std.json.Value, name: str) -> std.json.Value fail
 priv fn install(line: Line) needs { hearth.native.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Failed } {
     hearth.service.install() catch { hearth.service.Failed { why } => fail Failed { why: why.clone() } }
     let path = hearth.service.default_config()
-    for _ in 0..60 {
-        std.sys.Clock.sleep(std.time.millis(250))
+    for _ in 0..750 {
+        std.sys.Clock.sleep(std.time.millis(20))
         let up: Option<std.json.Value> = try { ask(open(path)?, "GET", "/api/settings", "")? }
         let .Some(v) = up else { continue }
         if line.json {
@@ -399,7 +420,7 @@ pub fn main(line: Line, path: str)
             for p in list_of(v, "plugins") {
                 for a in list_of(p, "accessories") {
                     say("${str_of(a, "name")} (${str_of(a, "model")})${if bool_of(a, "reachable") { "" } else { " NOT RESPONDING" }}")
-                    for s in list_of(a, "services") { say("  ${describe(s)}") }
+                    for text in lines(a) { say("  $text") }
                 }
             }
         }
@@ -413,7 +434,7 @@ pub fn main(line: Line, path: str)
         if line.json {
             say(after.encode())
         } else {
-            for s in list_of(after, "services") { say("$second: ${describe(s)}") }
+            for text in lines(after) { say("$second: $text") }
         }
         return
     }

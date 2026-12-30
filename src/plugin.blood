@@ -62,6 +62,17 @@ pub struct Accessory {
     /// `false` shows "No Response", for a device that is known but cannot be reached.
     pub reachable: bool = true
     pub services: Vec<Service>
+    /// Anything true of the device that HomeKit cannot say. Only the dashboard and the command line
+    /// show these.
+    pub facts: Vec<Fact> = []
+}
+
+/// Something about a device in its maker's own words, such as "Vane" and "Highest".
+pub struct Fact {
+    pub label: str
+    pub text: str
+    /// The characteristics this says better, shown in their place. Empty if HomeKit has none for it.
+    pub covers: Vec<Kind>
 }
 
 pub struct Service {

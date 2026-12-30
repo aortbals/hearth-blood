@@ -71,9 +71,9 @@ const wait = ms => new Promise(done => setTimeout(done, ms))
 async function settle(answer, said, port) {
   if (answer.restarting) {
     toast('Restarting Hearth')
-    if (port && String(port) !== location.port) { await wait(2500); location.port = port; return }
-    for (let i = 0; i < 60; i++) {
-      await wait(400)
+    if (port && String(port) !== location.port) { await wait(500); location.port = port; return }
+    for (let i = 0; i < 240; i++) {
+      await wait(100)
       const r = await fetch('/api/session', { signal: AbortSignal.timeout(2000) }).then(r => r.json(), () => null)
       if (r && r.started !== session.started) { session = r; break }
     }
@@ -112,7 +112,10 @@ const FACTS = [['11', 'Temperature', deg], ['10', 'Humidity', percent], ['B1', '
 // The value shown large, and the one in the corner: the first of these a device has.
 const LARGE = ['11', '10', '29', '25', 'B0'], CORNER = ['B1', '25', 'B0']
 function device(a) {
-  const all = a.services.flatMap(sv => FACTS.filter(([id]) => sv.values[id]).map(([id, label, say]) => { const v = sv.values[id].value; return { id, label, v, text: say(v) } }))
+  // A plugin's own words take the place of the values they cover.
+  const seen = new Set(), better = id => a.facts.find(f => f.covers.includes(id))
+  const all = a.services.flatMap(sv => FACTS.filter(([id]) => sv.values[id]).map(([id, label, say]) => { const v = sv.values[id].value; return { id, label, v, text: say(v), ...better(id) } }))
+    .filter(f => !f.covers || !seen.has(f.label) && seen.add(f.label)).concat(a.facts.filter(f => !f.covers.length))
   const pick = ids => ids.map(id => all.find(f => f.id === id)).find(Boolean), big = pick(LARGE), corner = pick(CORNER)
   const glow = !a.reachable ? '' : corner?.id === 'B1' ? ['', '', 'heat', 'cool'][corner.v] : '', rest = all.filter(f => f !== big && f !== corner)
   const lit = f => (f.id === '12' && glow === 'heat') || (f.id === 'D' && glow === 'cool')

@@ -63,6 +63,7 @@ pub struct Hub {
     pub state_path: str
     /// Links that can still sign a browser in.
     pub links: Vec<Link>
+    /// Set when Hearth should restart: once everyone has their answer, or at this time at the latest.
     pub restart_at: Option<u64>
     pub notes: Vec<Note>
     /// Processor time as a percentage of one core, over the last full minute.

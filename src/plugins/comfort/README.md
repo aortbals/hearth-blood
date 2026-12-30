@@ -21,20 +21,16 @@ Your login is saved in Hearth's `config.json` (`/var/lib/hearth/config.json` on 
 
 ## What you get
 
-Each mini split shows up as two accessories:
+Each mini split shows up in Apple Home as one accessory, with on/off, heat, cool, auto, target temperatures, room temperature, and swing if your unit has it.
 
-- A **heater-cooler** with on/off, heat, cool, auto, target temperatures, room temperature, and swing if your unit has it.
-- A **fan** for the speed. Turn it off to let the unit pick its own speed.
-
-They're separate because Apple Home saves every setting of a combined accessory into scenes without showing you.
+The dashboard and `hearth devices` also show the fan speed, the vane position, and dry and fan-only mode, in the Comfort app's words. Those aren't in Apple Home because it can't control them the way the unit works. Its fans have an off switch and always show a speed, for example, but a unit can't run without its fan and doesn't say how fast it is going on Auto. Use the remote or the Comfort app to change them.
 
 From a terminal:
 
 ```bash
 sudo hearth set Office mode=heat heat-to=70F
 sudo hearth set Office mode=auto heat-to=68F cool-to=75F swing=on
-sudo hearth set "Office Fan" speed=60
-sudo hearth set "Office Fan" speed=auto
+sudo hearth set Office mode=off
 ```
 
 ## Good to know
@@ -43,8 +39,8 @@ sudo hearth set "Office Fan" speed=auto
 - Hearth only contacts Mitsubishi when you open the Home app or the dashboard, run `hearth status`, or change something. Changes from the remote or the Comfort app show up then.
 - For the same reason, Home automations that start when the room reaches a temperature won't work reliably. Automations that run at a set time are fine.
 - Mitsubishi has its own chart for turning Celsius into Fahrenheit, so 70°F in the Comfort app is really 70.7°F. Hearth follows it, so both apps show the same temperature.
-- You can't pick dry or fan-only mode from Apple Home. If the unit is already in one, it shows as cooling or idle.
-- Changing the temperature or fan while the unit is off does nothing. Turn it on first, or in the same command.
+- While the unit is in dry or fan-only mode, Apple Home shows it as off, because it is neither heating nor cooling. Turning it on there starts heating or cooling. The dashboard shows what it is really doing.
+- Changing the temperature while the unit is off does nothing. Turn it on first, or in the same command.
 
 ## Problems
 

@@ -312,6 +312,19 @@ pub fn Database.write_status(d: Database, plugin: u64, mut w: std.json.Writer) {
         w.field_str("name", d.entries[i].accessory.name)
         w.field_str("model", d.entries[i].accessory.model)
         w.field_bool("reachable", d.reachable(i))
+        w.key("facts")
+        w.begin_array()
+        for f in d.entries[i].accessory.facts {
+            w.begin_object()
+            w.field_str("label", f.label)
+            w.field_str("text", f.text)
+            w.key("covers")
+            w.begin_array()
+            for k in f.covers { w.str(k.spec().uuid) }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
         w.key("services")
         w.begin_array()
         for s in d.entries[i].accessory.services {

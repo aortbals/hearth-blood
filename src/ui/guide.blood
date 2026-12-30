@@ -90,6 +90,11 @@ a dragged slider into one change, the dashboard and the command line. Do not reb
   Home, with its room and automations. A device that is known but offline has `reachable: false`.
 - `why` in `Unavailable` is shown on the dashboard and in the log. Say what a person can do about
   it. Never put a password, a token or a full response in it.
+- Never misrepresent a device. A control belongs in HomeKit only if it does there exactly what it
+  does on the device. If HomeKit has no word for a state, do not borrow a value that means
+  something else: leave it out, and put it in the accessory's `facts`, in the words the maker's
+  own app uses. The dashboard and the command line show facts; HomeKit never sees them. `covers`
+  names the characteristics a fact says better, and it is shown in their place.
 - An accessory's `id` and a service's `slot` are for good. Use a serial number, not a name or a
   position in a list.
 - Make few requests. Keep a session instead of signing in on every call, and wait after a refused

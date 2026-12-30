@@ -334,13 +334,51 @@ pub fn serve(mut h: hearth.hub.Hub, s: Settings, mut poll: std.sys.Poller, signa
         }
         h.measure(woke)
         dispatch(mut h, commands, mut sent, woke)
-        if h.restart_at is .Some(at) && woke >= at { running = false }
         let i = h.conns.len()
         while i > 0 {
             i -= 1
             if !h.conns[i].secure && woke > h.conns[i].seen + (if h.conns[i].web { BROWSER_LIFE } else { STRANGER_LIFE }) { h.conns[i].closing = true }
             if (h.conns[i].output.len() > 0 || h.conns[i].closing) && !flush(mut poll, mut h, i) { hang_up(mut poll, mut h, i) }
         }
+        if h.restart_at is .Some(at) && (woke >= at || !(h.conns.any { c => c.output.len() > 0 })) { running = false }
     }
     if h.restart_at is .None && bonjour.fd is .Some(fd) { multicast(fd, announcement(h, s, bonjour.address).packet(true)) }
+}
+
+priv fn quiet_hub() -> hearth.hub.Hub {
+    let identity = hearth.pairing.Identity { id: "AA:BB:CC:DD:EE:FF", seed: "", code: "031-45-154", controllers: [] }
+    let state = hearth.state.State { identity: move identity, number: 1, shape: "", known: [], sessions: [] }
+    let plugin = hearth.config.PluginConfig { plugin: "lamp", settings: .Null }
+    let h = hearth.hub.Hub.new(move state, hearth.config.Config { ca_file: .None, plugins: [move plugin] }, "/tmp/config.json", 0)
+    h.health[0].answered = SECOND
+    h
+}
+
+/// Whether the plugin is sent anything at `now`.
+priv fn asked(mut h: hearth.hub.Hub, commands: Vec<std.sync.Channel<hearth.host.Command>>, mut sent: Vec<u64>, now: u64) -> bool {
+    dispatch(mut h, commands, mut sent, now)
+    commands[0].try_recv() is .Ok(_)
+}
+
+test "a plugin is asked only when someone looks, and at most twice a minute" {
+    let h = quiet_hub()
+    let commands: Vec<std.sync.Channel<hearth.host.Command>> = []
+    commands.push_linear(std.sync.Channel.new<hearth.host.Command>(16))
+    let sent: Vec<u64> = [0]
+    // Nobody looks for a day.
+    for hour in 1..25 { assert !asked(mut h, commands, mut sent, hour * 3600 * SECOND) }
+
+    let now = 100_000 * SECOND
+    for _ in 0..3 { h.look(now) }
+    assert asked(mut h, commands, mut sent, now)
+    assert !asked(mut h, commands, mut sent, now)
+    // It answers. Someone looks again too soon, and is served once 30 seconds are up.
+    h.health[0].looking = false
+    h.health[0].answered = now
+    h.look(now + 5 * SECOND)
+    assert !asked(mut h, commands, mut sent, now + 40 * SECOND)
+    h.look(now + 15 * SECOND)
+    assert !asked(mut h, commands, mut sent, now + 15 * SECOND)
+    assert asked(mut h, commands, mut sent, now + 30 * SECOND)
+    for c in move commands { c.release() }
 }

@@ -1,7 +1,7 @@
 namespace hearth.plugins.comfort
 
 /// A cloud with one unit. It answers from `mode` and keeps every call it gets.
-priv struct Cloud { mode: str, refuse_login: bool, expired: bool, calls: Vec<str> }
+priv struct Cloud { mode: str, fan: str = "auto", vane: str = "auto", refuse_login: bool, expired: bool, calls: Vec<str> }
 
 priv layer FakeCloud(move cloud: std.sync.Shared<std.sync.Mutex<Cloud>>): hearth.http.Http {
     fn send(r: hearth.http.Request) -> hearth.http.Response fails { hearth.http.HttpError } {
@@ -31,7 +31,7 @@ priv fn answer(mut c: Cloud, path: str) -> hearth.http.Response {
     } else if path == "/devices/SER1/profile" {
         body = "[{\"hasModeHeat\":true,\"hasVaneSwing\":true,\"numberOfFanSpeeds\":5,\"minimumSetPoints\":{\"cool\":16,\"heat\":10,\"auto\":16},\"maximumSetPoints\":{\"cool\":31,\"heat\":31,\"auto\":31}}]"
     } else if path == "/devices/SER1" {
-        body = "{\"deviceSerial\":\"SER1\",\"fanSpeed\":\"auto\",\"airDirection\":\"auto\",\"modelNumber\":\"MSZ-FX12NL\",\"displayConfig\":{\"standby\":false}}"
+        body = "{\"deviceSerial\":\"SER1\",\"fanSpeed\":\"${c.fan}\",\"airDirection\":\"${c.vane}\",\"modelNumber\":\"MSZ-FX12NL\",\"displayConfig\":{\"standby\":false}}"
     } else if path == "/devices/send-command" {
         body = "{\"devices\":[\"SER1\"]}"
     } else {
@@ -71,18 +71,17 @@ priv fn applied(writes: Vec<hearth.plugin.Write>) -> Vec<hearth.plugin.Accessory
     hearth.plugin.Plugin.apply(writes) ?? []
 }
 
-test "a unit appears as a heater-cooler and a fan" {
+test "a unit appears as a heater-cooler and nothing else" {
     let c = cloud("heat")
     provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
         let all = refreshed()
-        assert all.len() == 2
-        assert all[0].name == "Office" && all[0].model == "MSZ-FX12NL" && all[1].name == "Office Fan"
+        assert all.len() == 1 && all[0].services.len() == 1
+        assert all[0].name == "Office" && all[0].model == "MSZ-FX12NL"
         assert shown(all, "SER1", .Active) == 1.0
         assert shown(all, "SER1", .CurrentHeaterCoolerState) == 2.0
         assert shown(all, "SER1", .TargetHeaterCoolerState) == 1.0
         assert shown(all, "SER1", .CurrentTemperature) == 21.5
         assert shown(all, "SER1", .HeatingThreshold) == 20.0
-        assert shown(all, "SER1:fan", .Active) == 0.0
     }
     std.sync.Shared.release_mutex(move c)
 }
@@ -135,25 +134,10 @@ test "a unit that is off gets no fan or temperature commands" {
     let c = cloud("off")
     provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
         let _ = refreshed()
-        let all = applied([write("SER1:fan", .RotationSpeed, 80.0), write("SER1", .CoolingThreshold, 18.0)])
+        let all = applied([write("SER1", .SwingMode, 1.0), write("SER1", .CoolingThreshold, 18.0)])
         assert !std.text.contains(last_call(c), "send-command")
-        assert shown(all, "SER1:fan", .Active) == 0.0
+        assert shown(all, "SER1", .SwingMode) == 0.0
         assert shown(all, "SER1", .CoolingThreshold) == 24.3
-    }
-    std.sync.Shared.release_mutex(move c)
-}
-
-test "fan speed, automatic fan and swing" {
-    let c = cloud("cool")
-    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
-        let _ = refreshed()
-        let all = applied([write("SER1:fan", .Active, 1.0), write("SER1:fan", .RotationSpeed, 80.0), write("SER1", .SwingMode, 1.0)])
-        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"fanSpeed\":\"powerful\",\"airDirection\":\"swing\"}}"
-        assert shown(all, "SER1:fan", .Active) == 1.0 && shown(all, "SER1:fan", .RotationSpeed) == 80.0
-        let _ = applied([write("SER1:fan", .Active, 0.0)])
-        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"fanSpeed\":\"auto\"}}"
-        let _ = applied([write("SER1:fan", .Active, 1.0)])
-        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"fanSpeed\":\"powerful\"}}"
     }
     std.sync.Shared.release_mutex(move c)
 }
@@ -185,4 +169,109 @@ test "a refused login is not repeated at once" {
         assert std.sync.Shared.with_mutex(c) { mut x => x.calls.len() } == 1
     }
     std.sync.Shared.release_mutex(move c)
+}
+
+/// What the dashboard says about `label`, or nothing.
+priv fn fact(all: Vec<hearth.plugin.Accessory>, id: str, label: str) -> str {
+    for a in all {
+        if a.id != id { continue }
+        for f in a.facts {
+            if f.label == label { return f.text.clone() }
+        }
+    }
+    ""
+}
+
+priv struct Mode { sent: str, name: str, heats: f64, doing: f64 }
+
+test "every mode is told as it is" {
+    let modes: Vec<Mode> = [
+        Mode { sent: "off", name: "Off", heats: 0.0, doing: 0.0 },
+        Mode { sent: "heat", name: "Heat", heats: 1.0, doing: 2.0 },
+        Mode { sent: "cool", name: "Cool", heats: 1.0, doing: 3.0 },
+        Mode { sent: "autoHeat", name: "Auto", heats: 1.0, doing: 2.0 },
+        Mode { sent: "autoCool", name: "Auto", heats: 1.0, doing: 3.0 },
+        Mode { sent: "dry", name: "Dry", heats: 0.0, doing: 0.0 },
+        Mode { sent: "vent", name: "Fan only", heats: 0.0, doing: 0.0 },
+        Mode { sent: "somethingNew", name: "somethingNew", heats: 0.0, doing: 0.0 },
+    ]
+    for m in modes {
+        let c = cloud(m.sent)
+        provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+            let all = refreshed()
+            assert fact(all, "SER1", "Mode") == m.name
+            assert shown(all, "SER1", .Active) == m.heats
+            assert shown(all, "SER1", .CurrentHeaterCoolerState) == m.doing
+        }
+        std.sync.Shared.release_mutex(move c)
+    }
+}
+
+test "every fan speed and vane position has the app's name" {
+    let fans: Vec<(str, str)> = [("auto", "Auto"), ("superQuiet", "Quiet"), ("quiet", "Low"), ("low", "Medium"), ("powerful", "High"), ("superPowerful", "Powerful")]
+    let vanes: Vec<(str, str)> = [("auto", "Auto"), ("swing", "Swing"), ("horizontal", "Highest"), ("midhorizontal", "High"), ("midpoint", "Middle"), ("midvertical", "Low"), ("vertical", "Lowest")]
+    for v in vanes {
+        for f in fans {
+            let c = cloud("heat")
+            std.sync.Shared.with_mutex(c) { mut x =>
+                x.fan = f.0.clone()
+                x.vane = v.0.clone()
+            }
+            provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+                let all = refreshed()
+                assert fact(all, "SER1", "Fan") == f.1 && fact(all, "SER1", "Vane") == v.1
+                assert shown(all, "SER1", .SwingMode) == (if v.0 == "swing" { 1.0 } else { 0.0 })
+            }
+            std.sync.Shared.release_mutex(move c)
+        }
+    }
+}
+
+/// Writes to a unit in `mode`, and the commands they should send: nothing if empty.
+priv struct Case { mode: str, vane: str, writes: Vec<hearth.plugin.Write>, sends: str }
+
+priv fn commands(call: str) -> str {
+    let mark = "\"commands\":"
+    let at: Option<u64> = try { std.text.find(call, mark)? }
+    let .Some(n) = at else { return "" }
+    call[n + mark.len()..call.len() - 1].clone()
+}
+
+test "drying and fan only go on until the unit is switched" {
+    let cases: Vec<Case> = [
+        Case { mode: "heat", vane: "auto", writes: [write("SER1", .Active, 0.0)], sends: "{\"operationMode\":\"off\"}" },
+        Case { mode: "vent", vane: "auto", writes: [write("SER1", .Active, 0.0)], sends: "{\"operationMode\":\"off\"}" },
+        Case { mode: "dry", vane: "auto", writes: [write("SER1", .Active, 0.0)], sends: "{\"operationMode\":\"off\"}" },
+        Case { mode: "dry", vane: "auto", writes: [write("SER1", .SwingMode, 1.0)], sends: "{\"airDirection\":\"swing\"}" },
+        Case { mode: "vent", vane: "auto", writes: [write("SER1", .Active, 1.0)], sends: "{\"operationMode\":\"cool\",\"spCool\":24.5}" },
+        Case { mode: "dry", vane: "auto", writes: [write("SER1", .CoolingThreshold, 20.0)], sends: "" },
+    ]
+    for one in cases {
+        let c = cloud(one.mode)
+        std.sync.Shared.with_mutex(c) { mut x => x.vane = one.vane.clone() }
+        provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+            let _ = refreshed()
+            let _ = applied(one.writes)
+        }
+        assert commands(last_call(c)) == one.sends
+        std.sync.Shared.release_mutex(move c)
+    }
+}
+
+test "a fixed vane stays put unless swing is turned on" {
+    let cases: Vec<Case> = [
+        Case { mode: "heat", vane: "horizontal", writes: [write("SER1", .SwingMode, 0.0)], sends: "" },
+        Case { mode: "heat", vane: "horizontal", writes: [write("SER1", .SwingMode, 1.0)], sends: "{\"airDirection\":\"swing\"}" },
+        Case { mode: "heat", vane: "swing", writes: [write("SER1", .SwingMode, 0.0)], sends: "{\"airDirection\":\"auto\"}" },
+    ]
+    for one in cases {
+        let c = cloud(one.mode)
+        std.sync.Shared.with_mutex(c) { mut x => x.vane = one.vane.clone() }
+        provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+            let _ = refreshed()
+            let _ = applied(one.writes)
+        }
+        assert commands(last_call(c)) == one.sends
+        std.sync.Shared.release_mutex(move c)
+    }
 }

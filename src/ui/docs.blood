@@ -97,7 +97,7 @@ You are done when `blood check` and `blood test` pass with tests for reading, ea
 <tr><th>Dashboard</th><th>Command</th></tr>
 <tr><td>Home</td><td><code>hearth status</code><br><code>hearth devices</code></td></tr>
 <tr><td>Activity</td><td><code>hearth activity</code></td></tr>
-<tr><td>Apple Home only. For scripts:</td><td><code>hearth set Office mode=heat heat-to=70F</code><br><code>hearth set "Office Fan" speed=auto</code></td></tr>
+<tr><td>Apple Home only. For scripts:</td><td><code>hearth set Office mode=heat heat-to=70F</code><br><code>hearth set Office mode=off</code></td></tr>
 <tr><td>Plugins</td><td><code>hearth plugins</code><br><code>hearth plugins add comfort</code><br><code>hearth plugins set comfort password=-</code><br><code>hearth plugins remove comfort</code></td></tr>
 <tr><td>Apple Home</td><td><code>hearth pair</code><br><code>hearth unpair --yes</code></td></tr>
 <tr><td>Settings</td><td><code>hearth settings</code><br><code>hearth settings set name=Hearth</code><br><code>hearth link</code><br><code>hearth sign-out-all</code><br><code>hearth restart</code></td></tr>

@@ -2,9 +2,8 @@
 /// behind the Mitsubishi Comfort app. Mitsubishi publishes no documentation; what is known comes
 /// from the homebridge-mitsubishi-heatpump and ha-comfort projects.
 ///
-/// Each unit is a heater-cooler plus a separate fan. On that fan, "off" means the unit picks its
-/// own speed. It is separate because Apple Home puts every setting of a combined accessory into
-/// scenes without showing them.
+/// Each unit is a heater-cooler. HomeKit cannot say or do the rest as the unit does, so fan speed,
+/// vane position, drying and fan only are facts, for the dashboard and the command line.
 namespace hearth.plugins.comfort
 
 const APP_VERSION: str = "3.2.4"
@@ -28,9 +27,8 @@ pub fn about() -> hearth.plugin.About {
             hearth.plugin.Field { key: "password", label: "Password", help: "Double-check it. A few wrong tries can lock you out for half an hour.", secret: true },
         ]
         notes: [
-            "Each unit shows up as two accessories: the unit itself, and a fan for its speed. Turn the fan off to let the unit pick its own speed.",
             "Changes from the remote or the Comfort app show up when you next open the Home app or this dashboard.",
-            "You can't pick dry or fan-only mode from Apple Home.",
+            "Apple Home can't show fan speed, vane position, dry or fan only the way the unit does, so you'll find those on this dashboard. Use the Comfort app or the remote to change them.",
             "If a login is refused, check the password in the Comfort app. Mitsubishi also rejects the right password for up to half an hour after several logins, so Hearth waits 30 minutes before trying again.",
             "It needs the internet, because everything goes through Mitsubishi's cloud.",
         ]
@@ -54,13 +52,13 @@ priv struct Unit {
     cool_to: f64
     /// As the cloud reports it: `off`, `heat`, `cool`, `dry`, `vent`, `autoHeat` or `autoCool`.
     mode: str
-    /// The last mode that was not `off`, as it would be sent.
+    /// The last of `heat`, `cool` and `auto`: what turning on heating or cooling goes back to.
     resume: str
     standby: bool
     fan: str
-    /// The speed to return to when the fan is taken off automatic.
-    manual_fan: str
     vane: str
+    /// The position to return to when swinging stops.
+    still_vane: str
     abilities: Abilities
 }
 
@@ -260,7 +258,7 @@ priv fn poll(mut s: State, settings: Settings) needs { hearth.http.Http, std.sys
 priv fn new_unit(serial: str) -> Unit {
     Unit {
         serial: serial.clone(), name: "Mini Split", model: "Mini Split", connected: true, room: 20.0, heat_to: 20.0, cool_to: 24.0
-        mode: "off", resume: "auto", standby: false, fan: "auto", manual_fan: "quiet", vane: "auto", abilities: Abilities {}
+        mode: "off", resume: "auto", standby: false, fan: "", vane: "", still_vane: "auto", abilities: Abilities {}
     }
 }
 
@@ -287,12 +285,14 @@ priv fn observe(mut u: Unit, v: std.json.Value) {
     if mode.len() > 0 { u.mode = move mode }
     if flag(v, "power") is .Some(on) && !on { u.mode = "off" }
     let before = text(v, "previousOperationMode")
-    if u.mode != "off" { u.resume = sendable(u.mode) } else if before.len() > 0 && before != "off" { u.resume = sendable(before) }
+    if climatic(u.mode) { u.resume = sendable(u.mode) } else if climatic(before) { u.resume = sendable(before) }
     let fan = text(v, "fanSpeed")
     if fan.len() > 0 { u.fan = move fan }
-    if percent(u.fan) > 0.0 { u.manual_fan = u.fan.clone() }
     let vane = text(v, "airDirection")
-    if vane.len() > 0 { u.vane = move vane }
+    if vane.len() > 0 {
+        if vane != "swing" { u.still_vane = vane.clone() }
+        u.vane = move vane
+    }
     if v.get_view("displayConfig") is .Some(d) { u.standby = flag(d, "standby") ?? false }
     let model = text(v, "modelNumber")
     if model.len() > 0 { u.model = move model }
@@ -301,15 +301,24 @@ priv fn observe(mut u: Unit, v: std.json.Value) {
 /// Automatic is reported by what it is doing but asked for by name.
 priv fn sendable(mode: str) -> str { if mode == "autoHeat" || mode == "autoCool" { "auto" } else { mode.clone() } }
 
-// ---- Fan speeds ------------------------------------------------------------------------------
+/// Whether a mode heats or cools, which is all HomeKit's heater-cooler knows. The others are drying,
+/// only blowing, and off.
+priv fn climatic(mode: str) -> bool { mode == "heat" || mode == "cool" || sendable(mode) == "auto" }
 
-/// A named speed as a slider position, or 0 for automatic and names not known.
-priv fn percent(fan: str) -> f64 {
-    if fan == "superQuiet" { 20.0 } else if fan == "quiet" { 40.0 } else if fan == "low" { 60.0 } else if fan == "powerful" { 80.0 } else if fan == "superPowerful" { 100.0 } else { 0.0 }
+// ---- The Comfort app's words ------------------------------------------------------------------
+
+// A word that is not known is shown as it came. There is none for a unit not reached yet.
+
+priv fn mode_name(mode: str) -> str {
+    match sendable(mode) { "heat" => "Heat", "cool" => "Cool", "auto" => "Auto", "dry" => "Dry", "vent" => "Fan only", "off" => "Off", other => other.clone() }
 }
 
-priv fn speed(x: f64) -> str {
-    if x <= 0.0 { "auto" } else if x <= 30.0 { "superQuiet" } else if x <= 50.0 { "quiet" } else if x <= 70.0 { "low" } else if x <= 90.0 { "powerful" } else { "superPowerful" }
+priv fn fan_name(fan: str) -> str {
+    match fan { "auto" => "Auto", "superQuiet" => "Quiet", "quiet" => "Low", "low" => "Medium", "powerful" => "High", "superPowerful" => "Powerful", "" => "Unknown", other => other.clone() }
+}
+
+priv fn vane_name(vane: str) -> str {
+    match vane { "auto" => "Auto", "swing" => "Swing", "horizontal" => "Highest", "midhorizontal" => "High", "midpoint" => "Middle", "midvertical" => "Low", "vertical" => "Lowest", "" => "Unknown", other => other.clone() }
 }
 
 // ---- Fahrenheit ------------------------------------------------------------------------------
@@ -363,27 +372,18 @@ const MAIN: u64 = 1
 
 priv fn accessories(units: Vec<Unit>) -> Vec<hearth.plugin.Accessory> {
     let out: Vec<hearth.plugin.Accessory> = []
-    for u in units {
-        out.push(climate(u))
-        out.push(fan(u))
-    }
+    for u in units { out.push(climate(u)) }
     out
-}
-
-priv fn accessory(u: Unit, suffix: str, move name: str, move service: hearth.plugin.Service) -> hearth.plugin.Accessory {
-    hearth.plugin.Accessory {
-        id: "${u.serial}$suffix", name: move name, manufacturer: "Mitsubishi Electric", model: u.model.clone()
-        serial: "${u.serial}$suffix", reachable: u.connected, services: [move service]
-    }
 }
 
 priv fn climate(u: Unit) -> hearth.plugin.Accessory {
     let a = u.abilities
-    let on = u.mode != "off"
+    // While it dries or only blows, it neither heats nor cools, so to HomeKit it is off.
+    let on = climatic(u.mode)
     // 0 off, 1 idle, 2 heating, 3 cooling.
-    let doing: i64 = if !on { 0 } else if u.standby || u.mode == "vent" || u.mode == "auto" { 1 } else if u.mode == "heat" || u.mode == "autoHeat" { 2 } else { 3 }
+    let doing: i64 = if !on { 0 } else if u.standby || u.mode == "auto" { 1 } else if u.mode == "heat" || u.mode == "autoHeat" { 2 } else { 3 }
     // 0 automatic, 1 heat, 2 cool. While off, what turning on would resume.
-    let target: i64 = if !a.heats || u.resume == "cool" || u.resume == "dry" { 2 } else if u.resume == "heat" { 1 } else { 0 }
+    let target: i64 = if !a.heats || u.resume == "cool" { 2 } else if u.resume == "heat" { 1 } else { 0 }
     let choices: Vec<i64> = if a.heats { [0, 1, 2] } else { [2] }
     let c: Vec<hearth.plugin.Characteristic> = [
         hearth.plugin.Characteristic.int(.Active, if on { 1 } else { 0 }),
@@ -394,17 +394,16 @@ priv fn climate(u: Unit) -> hearth.plugin.Accessory {
     ]
     if a.heats { c.push(hearth.plugin.Characteristic.float(.HeatingThreshold, like_app(u.heat_to)).within(a.heat_min, a.heat_max, 0.1)) }
     if a.swings { c.push(hearth.plugin.Characteristic.int(.SwingMode, if u.vane == "swing" { 1 } else { 0 })) }
-    accessory(u, "", u.name.clone(), hearth.plugin.Service { slot: MAIN, kind: .HeaterCooler, characteristics: move c })
-}
-
-priv fn fan(u: Unit) -> hearth.plugin.Accessory {
-    let fixed = u.mode != "off" && percent(u.fan) > 0.0
-    let shown = if percent(u.fan) > 0.0 { percent(u.fan) } else { percent(u.manual_fan) }
-    let c: Vec<hearth.plugin.Characteristic> = [
-        hearth.plugin.Characteristic.int(.Active, if fixed { 1 } else { 0 }),
-        hearth.plugin.Characteristic.float(.RotationSpeed, shown).within(0.0, 100.0, 20.0),
-    ]
-    accessory(u, ":fan", "${u.name} Fan", hearth.plugin.Service { slot: MAIN, kind: .Fan, characteristics: move c })
+    let facts: Vec<hearth.plugin.Fact> = [hearth.plugin.Fact { label: "Mode", text: mode_name(u.mode), covers: [.Active, .TargetHeaterCoolerState] }]
+    if u.mode != "off" && !on { facts.push(hearth.plugin.Fact { label: "Now", text: mode_name(u.mode), covers: [.CurrentHeaterCoolerState] }) }
+    if u.vane.len() > 0 || a.swings { facts.push(hearth.plugin.Fact { label: "Vane", text: vane_name(u.vane), covers: [.SwingMode] }) }
+    // Not in HomeKit: its fans need a speed even on automatic, and an off switch.
+    facts.push(hearth.plugin.Fact { label: "Fan", text: fan_name(u.fan), covers: [] })
+    hearth.plugin.Accessory {
+        id: u.serial.clone(), name: u.name.clone(), manufacturer: "Mitsubishi Electric", model: u.model.clone()
+        serial: u.serial.clone(), reachable: u.connected, facts: move facts
+        services: [hearth.plugin.Service { slot: MAIN, kind: .HeaterCooler, characteristics: move c }]
+    }
 }
 
 // ---- From HomeKit ----------------------------------------------------------------------------
@@ -415,65 +414,60 @@ priv struct Wanted {
     mode: Option<str>
     heat_to: Option<f64>
     cool_to: Option<f64>
-    fan: Option<str>
     vane: Option<str>
 }
 
 priv fn half(x: f64, low: f64, high: f64) -> f64 { std.f64.min(std.f64.max(std.f64.floor(x * 2.0 + 0.5) / 2.0, low), high) }
 
-/// Turns HomeKit's writes to a unit and its fan into the one command that carries them out.
+/// Turns HomeKit's writes to a unit into the one command that carries them out.
 priv fn plan(u: Unit, writes: Vec<hearth.plugin.Write>) -> Wanted {
-    let on = u.mode != "off"
-    let w = Wanted { mode: .None, heat_to: .None, cool_to: .None, fan: .None, vane: .None }
-    let power = on
+    let w = Wanted { mode: .None, heat_to: .None, cool_to: .None, vane: .None }
     let mode = u.resume.clone()
-    let fan_id = "${u.serial}:fan"
-    let fan_on: Option<bool> = .None
-    let fan_speed: Option<f64> = .None
+    let power: Option<bool> = .None
     for x in writes {
+        if x.accessory != u.serial { continue }
         let n = x.value.number()
-        if x.accessory == u.serial {
-            match x.kind {
-                .Active => power = n != 0.0,
-                .TargetHeaterCoolerState => mode = if n == 1.0 { "heat" } else if n == 2.0 { "cool" } else { "auto" },
-                .HeatingThreshold => w.heat_to = .Some(chosen(n, u.abilities.heat_min, u.abilities.heat_max)),
-                .CoolingThreshold => w.cool_to = .Some(chosen(n, u.abilities.cool_min, u.abilities.cool_max)),
-                .SwingMode => w.vane = .Some(if n != 0.0 { "swing" } else { "auto" }),
-                _ => {},
-            }
-        } else if x.accessory == fan_id {
-            match x.kind {
-                .Active => fan_on = .Some(n != 0.0),
-                .RotationSpeed => fan_speed = .Some(n),
-                _ => {},
-            }
+        match x.kind {
+            .Active => power = .Some(n != 0.0),
+            .TargetHeaterCoolerState => mode = if n == 1.0 { "heat" } else if n == 2.0 { "cool" } else { "auto" },
+            .HeatingThreshold => w.heat_to = .Some(chosen(n, u.abilities.heat_min, u.abilities.heat_max)),
+            .CoolingThreshold => w.cool_to = .Some(chosen(n, u.abilities.cool_min, u.abilities.cool_max)),
+            .SwingMode => if n != 0.0 { w.vane = .Some("swing") } else if u.vane == "swing" { w.vane = .Some(u.still_vane.clone()) },
+            _ => {},
         }
     }
-    if !power {
+
+    // What the unit should be doing. Drying and fan only go on unless it is switched.
+    let now = sendable(u.mode)
+    let goal = now.clone()
+    if power ?? climatic(u.mode) {
+        goal = move mode
+    } else if power is .Some(_) {
+        goal = "off"
+    }
+    if goal == "off" {
         // A unit that is off refuses everything but a mode, so turning off sends nothing else and
         // changes to a unit that stays off are dropped.
-        let off = Wanted { mode: .None, heat_to: .None, cool_to: .None, fan: .None, vane: .None }
-        if on { off.mode = .Some("off") }
+        let off = Wanted { mode: .None, heat_to: .None, cool_to: .None, vane: .None }
+        if now != "off" { off.mode = .Some("off") }
         return off
     }
-    if !on || mode != u.resume { w.mode = .Some(mode.clone()) }
-    if !on {
-        // The cloud can hold stale temperatures for a unit that was off.
-        if w.heat_to is .None && mode != "cool" && u.abilities.heats { w.heat_to = .Some(half(u.heat_to, u.abilities.heat_min, u.abilities.heat_max)) }
-        if w.cool_to is .None && mode != "heat" { w.cool_to = .Some(half(u.cool_to, u.abilities.cool_min, u.abilities.cool_max)) }
+    if climatic(goal) {
+        if !climatic(u.mode) {
+            // The cloud can hold stale temperatures for a unit that was off.
+            if w.heat_to is .None && goal != "cool" && u.abilities.heats { w.heat_to = .Some(half(u.heat_to, u.abilities.heat_min, u.abilities.heat_max)) }
+            if w.cool_to is .None && goal != "heat" { w.cool_to = .Some(half(u.cool_to, u.abilities.cool_min, u.abilities.cool_max)) }
+        }
+    } else {
+        w.heat_to = .None
+        w.cool_to = .None
     }
-    if fan_on is .Some(fixed) && !fixed {
-        w.fan = .Some("auto")
-    } else if fan_speed is .Some(x) {
-        w.fan = .Some(speed(x))
-    } else if fan_on is .Some(_) {
-        w.fan = .Some(u.manual_fan.clone())
-    }
+    if goal != now { w.mode = .Some(goal.clone()) }
     w
 }
 
 priv fn Wanted.is_empty(w: Wanted) -> bool {
-    w.mode is .None && w.heat_to is .None && w.cool_to is .None && w.fan is .None && w.vane is .None
+    w.mode is .None && w.heat_to is .None && w.cool_to is .None && w.vane is .None
 }
 
 priv fn Wanted.json(w: Wanted) -> str {
@@ -482,7 +476,6 @@ priv fn Wanted.json(w: Wanted) -> str {
     if w.mode is .Some(x) { out.field_str("operationMode", x) }
     if w.heat_to is .Some(x) { out.field_f64("spHeat", x) }
     if w.cool_to is .Some(x) { out.field_f64("spCool", x) }
-    if w.fan is .Some(x) { out.field_str("fanSpeed", x) }
     if w.vane is .Some(x) { out.field_str("airDirection", x) }
     out.end_object()
     std.json.Writer.finish(move out)
@@ -492,13 +485,12 @@ priv fn Wanted.json(w: Wanted) -> str {
 priv fn Wanted.show(w: Wanted, mut u: Unit) {
     if w.mode is .Some(x) {
         u.mode = x.clone()
-        if x != "off" { u.resume = x.clone() }
+        if climatic(x) { u.resume = x.clone() }
     }
     if w.heat_to is .Some(x) { u.heat_to = x }
     if w.cool_to is .Some(x) { u.cool_to = x }
-    if w.fan is .Some(x) {
-        u.fan = x.clone()
-        if percent(x) > 0.0 { u.manual_fan = x.clone() }
+    if w.vane is .Some(x) {
+        u.vane = x.clone()
+        if x != "swing" { u.still_vane = x.clone() }
     }
-    if w.vane is .Some(x) { u.vane = x.clone() }
 }

@@ -168,6 +168,9 @@ step('refuses a second pairing')
 let home
 await until(async () => (home = (await phone.getAccessories()).accessories).length > 1, 'the units appear')
 assert.equal(home.length, 2)
+// Everything a phone can change on the unit: on, mode, heat to, cool to. Never the fan or vane.
+const can = home[1].services.flatMap((x) => x.characteristics).filter((c) => c.perms.includes('pw')).map((c) => c.type.replace(/^0+/, '').split('-')[0]).filter((t) => t !== '14')
+assert.deepEqual(can.sort(), ['12', 'B0', 'B2', 'D'])
 assert.ok(home.every((a) => a.services.some((s) => s.type.replace(/^0+/, '').startsWith('3E'))))
 const find = (aid, type) => home.find((a) => a.aid === aid).services.flatMap((s) => s.characteristics).find((c) => c.type.replace(/^0+/, '').split('-')[0] === type)
 const climate = home[1].aid
@@ -412,5 +415,6 @@ assert.ok(await discover(1), 'Bonjour invites pairing again')
 step('can be unpaired')
 console.log(`    memory in use: ${memory().toFixed(1)} MB`)
 await stop()
+assert.ok(commands.every((c) => Object.keys(c.commands).every((k) => ['operationMode', 'spHeat', 'spCool'].includes(k))))
 step('stops cleanly')
 process.exit(0)

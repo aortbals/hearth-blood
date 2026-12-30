@@ -21,15 +21,15 @@ Your login is saved in Hearth's `config.json` (`/var/lib/hearth/config.json` on 
 
 ## What you get
 
-Each mini split shows up in Apple Home as one accessory, with on/off, heat, cool, auto, target temperatures, room temperature, and swing if your unit has it.
+Each mini split shows up in Apple Home as one accessory, with on/off, heat, cool, auto, target temperatures and room temperature.
 
-The dashboard and `hearth devices` also show the fan speed, the vane position, and dry and fan-only mode, in the Comfort app's words. Those aren't in Apple Home because it can't control them the way the unit works. Its fans have an off switch and always show a speed, for example, but a unit can't run without its fan and doesn't say how fast it is going on Auto. Use the remote or the Comfort app to change them.
+The dashboard and `hearth devices` also show the fan speed, the vane position, and dry and fan-only mode, in the Comfort app's words. Those aren't in Apple Home because it can't control them the way the unit works. Its fans have an off switch and always show a speed, for example, but a unit can't run without its fan and doesn't say how fast it is going on Auto. A vane there can only swing or not, but yours has seven settings. Hearth never sends a fan or vane command. Use the remote or the Comfort app to change them.
 
 From a terminal:
 
 ```bash
 sudo hearth set Office mode=heat heat-to=70F
-sudo hearth set Office mode=auto heat-to=68F cool-to=75F swing=on
+sudo hearth set Office mode=auto heat-to=68F cool-to=75F
 sudo hearth set Office mode=off
 ```
 

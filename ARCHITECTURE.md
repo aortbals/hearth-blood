@@ -45,7 +45,7 @@ Someone drags the temperature in Apple Home:
 
 `hearth set` takes the same path from step 1, so phones hear of its changes too. The dashboard only shows devices.
 
-Hearth never misrepresents a device. HomeKit has no word for some states, such as a mini split's dry mode or the position of its vane, and some controls would not work there as they do on the device, such as its fan. Hearth leaves those out of HomeKit instead of passing them off as something else. The plugin hands them over as `facts`, and only the dashboard and the command line show them.
+Hearth never misrepresents a device. HomeKit has no word for some states, such as a mini split's dry mode or the position of its vane, and some controls would not work there as they do on the device, such as its fan and swing. Hearth leaves those out of HomeKit instead of passing them off as something else. The plugin hands them over as `facts`, and only the dashboard and the command line show them.
 
 ## Reading devices
 

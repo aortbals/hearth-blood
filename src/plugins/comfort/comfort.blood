@@ -14,6 +14,8 @@ const LOGIN_GAP: u64 = 10 * SECOND
 /// Mitsubishi answers "wrong password" to a good one for up to half an hour after several logins,
 /// so wait well past that before trying again.
 const REFUSED_GAP: u64 = 1800 * SECOND
+/// How long the cloud can take to show what it was sent.
+const CATCH_UP: u64 = 10 * SECOND
 /// How often to look for new units and re-read what each can do.
 const SURVEY_GAP: u64 = 3600 * SECOND
 
@@ -28,7 +30,7 @@ pub fn about() -> hearth.plugin.About {
         ]
         notes: [
             "Changes from the remote or the Comfort app show up when you next open the Home app or this dashboard.",
-            "Apple Home can't show fan speed, vane position, dry or fan only the way the unit does, so you'll find those on this dashboard. Use the Comfort app or the remote to change them.",
+            "Apple Home can't handle fan speed, vane position, dry or fan only the way the unit does, so you'll find those on this dashboard. Use the Comfort app or the remote to change them.",
             "If a login is refused, check the password in the Comfort app. Mitsubishi also rejects the right password for up to half an hour after several logins, so Hearth waits 30 minutes before trying again.",
             "It needs the internet, because everything goes through Mitsubishi's cloud.",
         ]
@@ -57,15 +59,14 @@ priv struct Unit {
     standby: bool
     fan: str
     vane: str
-    /// The position to return to when swinging stops.
-    still_vane: str
+    /// When it was last sent a command, if it was.
+    sent_at: Option<u64>
     abilities: Abilities
 }
 
 @derive(Copy)
 priv struct Abilities {
     heats: bool = true
-    swings: bool = false
     heat_min: f64 = 16.0
     heat_max: f64 = 31.0
     cool_min: f64 = 16.0
@@ -95,10 +96,20 @@ pub layer Comfort(move settings: Settings): hearth.plugin.Plugin needs { hearth.
     fn apply(writes: Vec<hearth.plugin.Write>) -> Vec<hearth.plugin.Accessory> fails { hearth.plugin.Unavailable } {
         std.sync.Shared.with_mutex(state) { mut s =>
             for i in 0..s.units.len() {
+                if !(writes.any { w => w.accessory == s.units[i].serial }) { continue }
+                let now = std.sys.Clock.now()
+                // Switching it sends a mode and temperatures, and they may have been changed elsewhere since
+                // the last look. Right after a command the cloud still has the values from before it.
+                let caught_up = if s.units[i].sent_at is .Some(at) { now >= at + CATCH_UP } else { true }
+                if caught_up && (plan(s.units[i], writes).mode is .Some(_) || !climatic(s.units[i].mode)) {
+                    let record = call(mut s, settings, "GET", "/devices/${s.units[i].serial}", "")?
+                    observe(mut s.units[i], record)
+                }
                 let wanted = plan(s.units[i], writes)
                 if wanted.is_empty() { continue }
                 let body = "{\"deviceSerial\":${std.json.encode(s.units[i].serial)},\"commands\":${wanted.json()}}"
                 let _ = call(mut s, settings, "POST", "/devices/send-command", body)?
+                s.units[i].sent_at = .Some(now)
                 wanted.show(mut s.units[i])
             }
             accessories(s.units)
@@ -262,12 +273,12 @@ priv fn poll(mut s: State, settings: Settings) needs { hearth.http.Http, std.sys
 priv fn new_unit(serial: str) -> Unit {
     Unit {
         serial: serial.clone(), name: "Mini Split", model: "Mini Split", connected: true, room: 20.0, heat_to: 20.0, cool_to: 24.0
-        mode: "off", resume: "auto", standby: false, fan: "", vane: "", still_vane: "auto", abilities: Abilities {}
+        mode: "off", resume: "auto", standby: false, fan: "", vane: "", sent_at: .None, abilities: Abilities {}
     }
 }
 
 priv fn abilities(p: std.json.Value) -> Abilities {
-    let a = Abilities { heats: flag(p, "hasModeHeat") ?? true, swings: flag(p, "hasVaneSwing") ?? false }
+    let a = Abilities { heats: flag(p, "hasModeHeat") ?? true }
     if p.get_view("minimumSetPoints") is .Some(low) {
         a.heat_min = std.f64.min(number(low, "heat") ?? 16.0, number(low, "auto") ?? 16.0)
         a.cool_min = std.f64.min(number(low, "cool") ?? 16.0, number(low, "auto") ?? 16.0)
@@ -293,10 +304,7 @@ priv fn observe(mut u: Unit, v: std.json.Value) {
     let fan = text(v, "fanSpeed")
     if fan.len() > 0 { u.fan = move fan }
     let vane = text(v, "airDirection")
-    if vane.len() > 0 {
-        if vane != "swing" { u.still_vane = vane.clone() }
-        u.vane = move vane
-    }
+    if vane.len() > 0 { u.vane = move vane }
     if v.get_view("displayConfig") is .Some(d) { u.standby = flag(d, "standby") ?? false }
     let model = text(v, "modelNumber")
     if model.len() > 0 { u.model = move model }
@@ -397,11 +405,11 @@ priv fn climate(u: Unit) -> hearth.plugin.Accessory {
         hearth.plugin.Characteristic.float(.CoolingThreshold, like_app(u.cool_to)).within(a.cool_min, a.cool_max, 0.1),
     ]
     if a.heats { c.push(hearth.plugin.Characteristic.float(.HeatingThreshold, like_app(u.heat_to)).within(a.heat_min, a.heat_max, 0.1)) }
-    if a.swings { c.push(hearth.plugin.Characteristic.int(.SwingMode, if u.vane == "swing" { 1 } else { 0 })) }
     let facts: Vec<hearth.plugin.Fact> = [hearth.plugin.Fact { label: "Mode", text: mode_name(u.mode), covers: [.Active, .TargetHeaterCoolerState] }]
     if u.mode != "off" && !on { facts.push(hearth.plugin.Fact { label: "Now", text: mode_name(u.mode), covers: [.CurrentHeaterCoolerState] }) }
-    if u.vane.len() > 0 || a.swings { facts.push(hearth.plugin.Fact { label: "Vane", text: vane_name(u.vane), covers: [.SwingMode] }) }
-    // Not in HomeKit: its fans need a speed even on automatic, and an off switch.
+    // Neither is in HomeKit. It knows a vane only as swinging or not, and its fans need a speed even on
+    // automatic, and an off switch.
+    if u.vane.len() > 0 { facts.push(hearth.plugin.Fact { label: "Vane", text: vane_name(u.vane), covers: [] }) }
     facts.push(hearth.plugin.Fact { label: "Fan", text: fan_name(u.fan), covers: [] })
     hearth.plugin.Accessory {
         id: u.serial.clone(), name: u.name.clone(), manufacturer: "Mitsubishi Electric", model: u.model.clone()
@@ -413,19 +421,18 @@ priv fn climate(u: Unit) -> hearth.plugin.Accessory {
 // ---- From HomeKit ----------------------------------------------------------------------------
 
 /// One command for one unit. The adapter accepts values it does not understand and ignores them,
-/// so only known ones are ever put here.
+/// so only known ones are ever put here. There is no fan or vane, so neither can change by mistake.
 priv struct Wanted {
     mode: Option<str>
     heat_to: Option<f64>
     cool_to: Option<f64>
-    vane: Option<str>
 }
 
 priv fn half(x: f64, low: f64, high: f64) -> f64 { std.f64.min(std.f64.max(std.f64.floor(x * 2.0 + 0.5) / 2.0, low), high) }
 
 /// Turns HomeKit's writes to a unit into the one command that carries them out.
 priv fn plan(u: Unit, writes: Vec<hearth.plugin.Write>) -> Wanted {
-    let w = Wanted { mode: .None, heat_to: .None, cool_to: .None, vane: .None }
+    let w = Wanted { mode: .None, heat_to: .None, cool_to: .None }
     let mode = u.resume.clone()
     let power: Option<bool> = .None
     for x in writes {
@@ -436,7 +443,6 @@ priv fn plan(u: Unit, writes: Vec<hearth.plugin.Write>) -> Wanted {
             .TargetHeaterCoolerState => mode = if n == 1.0 { "heat" } else if n == 2.0 { "cool" } else { "auto" },
             .HeatingThreshold => w.heat_to = .Some(chosen(n, u.abilities.heat_min, u.abilities.heat_max)),
             .CoolingThreshold => w.cool_to = .Some(chosen(n, u.abilities.cool_min, u.abilities.cool_max)),
-            .SwingMode => if n != 0.0 { w.vane = .Some("swing") } else if u.vane == "swing" { w.vane = .Some(u.still_vane.clone()) },
             _ => {},
         }
     }
@@ -452,7 +458,7 @@ priv fn plan(u: Unit, writes: Vec<hearth.plugin.Write>) -> Wanted {
     if goal == "off" {
         // A unit that is off refuses everything but a mode, so turning off sends nothing else and
         // changes to a unit that stays off are dropped.
-        let off = Wanted { mode: .None, heat_to: .None, cool_to: .None, vane: .None }
+        let off = Wanted { mode: .None, heat_to: .None, cool_to: .None }
         if now != "off" { off.mode = .Some("off") }
         return off
     }
@@ -471,7 +477,7 @@ priv fn plan(u: Unit, writes: Vec<hearth.plugin.Write>) -> Wanted {
 }
 
 priv fn Wanted.is_empty(w: Wanted) -> bool {
-    w.mode is .None && w.heat_to is .None && w.cool_to is .None && w.vane is .None
+    w.mode is .None && w.heat_to is .None && w.cool_to is .None
 }
 
 priv fn Wanted.json(w: Wanted) -> str {
@@ -480,7 +486,6 @@ priv fn Wanted.json(w: Wanted) -> str {
     if w.mode is .Some(x) { out.field_str("operationMode", x) }
     if w.heat_to is .Some(x) { out.field_f64("spHeat", x) }
     if w.cool_to is .Some(x) { out.field_f64("spCool", x) }
-    if w.vane is .Some(x) { out.field_str("airDirection", x) }
     out.end_object()
     std.json.Writer.finish(move out)
 }
@@ -493,8 +498,4 @@ priv fn Wanted.show(w: Wanted, mut u: Unit) {
     }
     if w.heat_to is .Some(x) { u.heat_to = x }
     if w.cool_to is .Some(x) { u.cool_to = x }
-    if w.vane is .Some(x) {
-        u.vane = x.clone()
-        if x != "swing" { u.still_vane = x.clone() }
-    }
 }

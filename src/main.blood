@@ -1,0 +1,110 @@
+/// `hearth CONFIG` runs the bridge.
+namespace hearth
+
+@derive(std.Json)
+priv struct Config {
+    name: str = "Hearth"
+    port: u16 = 51827
+    /// Where pairings are kept.
+    state: str = "hearth-state.json"
+    ca_file: str = "/etc/ssl/certs/ca-certificates.crt"
+    plugins: Vec<PluginConfig>
+}
+
+@derive(std.Json)
+priv struct PluginConfig { plugin: str, settings: std.json.Value }
+
+priv struct Stop { why: str }
+
+priv fn read_config(path: str) -> Config needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail Stop { why: "cannot read $path" } }
+    let config = std.json.decode_bytes<Config>(bytes) catch { _ => fail Stop { why: "$path is not a valid configuration" } }
+    let info: Option<std.sys.Stat> = try { std.sys.Fs.stat(path)? }
+    if info is .Some(s) && s.mode % 64 != 0 {
+        std.sys.Stdio.eprintln("warning: other users can read $path, which holds passwords; run: chmod 600 $path")
+    }
+    if config.name.len() == 0 || config.name.len() > 48 { fail Stop { why: "name must be 1 to 48 bytes long" } }
+    if config.plugins.len() == 0 { fail Stop { why: "$path names no plugins" } }
+    for i in 0..config.plugins.len() {
+        let name = config.plugins[i].plugin
+        if !hearth.plugins.exists(name) { fail Stop { why: "there is no plugin called $name" } }
+        for j in 0..i {
+            if config.plugins[j].plugin == name { fail Stop { why: "plugin $name is listed twice" } }
+        }
+    }
+    config
+}
+
+priv fn bridge(path: str)
+    needs { hearth.native.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { Stop, std.sys.IoError }
+{
+    let config = read_config(path)?
+    let state = hearth.state.load(config.state) catch { hearth.state.BadState { why } => fail Stop { why: why.clone() } }
+    // Prove the file can be written now, not at the moment of pairing.
+    if !hearth.state.save(config.state, state) { fail Stop { why: "cannot write ${config.state}" } }
+    if !state.identity.paired() {
+        std.sys.Stdio.eprintln("not paired yet. In the Home app: Add Accessory, More options, \"${config.name}\", code ${state.identity.code}")
+    }
+
+    // Threads inherit the blocked signals only if the watcher comes first.
+    let poll = std.sys.Poll.open()?
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let waker = poll.waker(std.sys.Token { raw: hearth.server.REPORTS }) catch {
+        e => {
+            std.sys.Signals.close(move signals) catch { _ => {} }
+            fail e
+        },
+    }
+    let names: Vec<str> = []
+    let settings: Vec<str> = []
+    for p in config.plugins {
+        names.push(p.plugin.clone())
+        settings.push(std.json.encode(p.settings))
+    }
+    let hub = hearth.hub.Hub.new(move state, config.name, names.clone(), config.state.clone())
+    let reports: std.sync.Channel<hearth.host.Report> = std.sync.Channel.new<hearth.host.Report>(16)
+    let commands: Vec<std.sync.Channel<hearth.host.Command>> = []
+    for _ in names { commands.push_linear(std.sync.Channel.new<hearth.host.Command>(16)) }
+    let ca = config.ca_file.clone()
+    scope {
+        let task = fork {
+            std.tasks.for_n_unordered(names.len(), names.len(), |i: u64| -> () {
+                hearth.plugins.run(i, names[i], settings[i], ca, commands[i], reports, waker)
+            })
+        }
+        let serving: Option<()> = try {
+            hearth.server.serve(mut hub, hearth.server.Settings { name: config.name.clone(), port: config.port }, mut poll, signals, commands, reports)?
+        }
+        if serving is .None { std.sys.Stdio.eprintln("hearth: the network failed; is port ${config.port} already in use?") }
+        // State is already on disk. Leave now rather than wait for a plugin's network call.
+        std.sys.Process.exit(if serving is .None { 1 } else { 0 })
+        for c in commands { c.close() }
+        std.tasks.Task.join_ok(move task)
+    }
+    waker.release()
+    for c in move commands { c.release() }
+    reports.release()
+    std.sys.Signals.close(move signals)?
+    std.sys.Poll.close(mut poll)?
+}
+
+pub fn main()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc }
+{
+    let .Some(path) = std.sys.Env.arg(0) else {
+        std.sys.Stdio.eprintln("usage: hearth CONFIG")
+        std.sys.Process.exit(2)
+        return
+    }
+    provide { hearth.native.Sys, std.tasks.PoolTasks } { try { bridge(path)? } catch {
+        Stop { why } => {
+            std.sys.Stdio.eprintln("hearth: $why")
+            std.sys.Process.exit(1)
+        },
+        std.sys.IoError { kind: _, path: at } => {
+            std.sys.Stdio.eprintln("hearth: the system refused something needed to start $at")
+            std.sys.Process.exit(1)
+        },
+    } }
+}

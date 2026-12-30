@@ -1,0 +1,188 @@
+namespace hearth.plugins.comfort
+
+/// A cloud with one unit. It answers from `mode` and keeps every call it gets.
+priv struct Cloud { mode: str, refuse_login: bool, expired: bool, calls: Vec<str> }
+
+priv layer FakeCloud(move cloud: std.sync.Shared<std.sync.Mutex<Cloud>>): hearth.http.Http {
+    fn send(r: hearth.http.Request) -> hearth.http.Response fails { hearth.http.HttpError } {
+        std.sync.Shared.with_mutex(cloud) { mut c =>
+            let path = std.text.strip_prefix(r.url, "https://cloud/v3") ?? r.url
+            c.calls.push("${r.method} $path ${r.body}")
+            answer(mut c, path)
+        }
+    }
+}
+
+priv fn answer(mut c: Cloud, path: str) -> hearth.http.Response {
+    let body = ""
+    let status: u64 = 200
+    if path == "/login" {
+        if c.refuse_login { status = 403 }
+        body = "{\"token\":{\"access\":\"A1\",\"refresh\":\"R1\"}}"
+    } else if path == "/refresh" {
+        body = "{\"access\":\"A2\",\"refresh\":\"R2\"}"
+    } else if c.expired {
+        c.expired = false
+        status = 401
+    } else if path == "/sites" {
+        body = "[{\"id\":\"s1\",\"name\":\"Home\"}]"
+    } else if path == "/sites/s1/zones" {
+        body = "[{\"id\":\"z1\",\"name\":\"Office\",\"adapter\":{\"deviceSerial\":\"SER1\",\"roomTemp\":21.5,\"spHeat\":20,\"spCool\":24.3,\"humidity\":null,\"power\":${if c.mode == "off" { "0" } else { "1" }},\"operationMode\":\"${c.mode}\",\"previousOperationMode\":\"cool\",\"connected\":true}}]"
+    } else if path == "/devices/SER1/profile" {
+        body = "[{\"hasModeHeat\":true,\"hasVaneSwing\":true,\"numberOfFanSpeeds\":5,\"minimumSetPoints\":{\"cool\":16,\"heat\":10,\"auto\":16},\"maximumSetPoints\":{\"cool\":31,\"heat\":31,\"auto\":31}}]"
+    } else if path == "/devices/SER1" {
+        body = "{\"deviceSerial\":\"SER1\",\"fanSpeed\":\"auto\",\"airDirection\":\"auto\",\"modelNumber\":\"MSZ-FX12NL\",\"displayConfig\":{\"standby\":false}}"
+    } else if path == "/devices/send-command" {
+        body = "{\"devices\":[\"SER1\"]}"
+    } else {
+        status = 404
+    }
+    hearth.http.Response { status, body: move body }
+}
+
+priv fn cloud(mode: str) -> std.sync.Shared<std.sync.Mutex<Cloud>> {
+    std.sync.Shared.new_mutex<Cloud>(Cloud { mode: mode.clone(), refuse_login: false, expired: false, calls: [] })
+}
+
+priv fn settings() -> Settings { Settings { username: "me@example.com", password: "a\"b", url: "https://cloud/v3" } }
+
+priv fn last_call(c: std.sync.Shared<std.sync.Mutex<Cloud>>) -> str {
+    std.sync.Shared.with_mutex(c) { mut x => x.calls[x.calls.len() - 1].clone() }
+}
+
+priv fn write(accessory: str, kind: hearth.plugin.Kind, n: f64) -> hearth.plugin.Write {
+    hearth.plugin.Write { accessory: accessory.clone(), slot: 1, kind, value: .Float { x: n } }
+}
+
+priv fn shown(all: Vec<hearth.plugin.Accessory>, id: str, kind: hearth.plugin.Kind) -> f64 {
+    for a in all {
+        if a.id != id { continue }
+        for c in a.services[0].characteristics {
+            if c.kind == kind { return c.value.number() }
+        }
+    }
+    -1.0
+}
+
+/// Empty when the plugin failed, which no test expects.
+priv fn refreshed() -> Vec<hearth.plugin.Accessory> needs { hearth.plugin.Plugin } { hearth.plugin.Plugin.refresh() ?? [] }
+
+priv fn applied(writes: Vec<hearth.plugin.Write>) -> Vec<hearth.plugin.Accessory> needs { hearth.plugin.Plugin } {
+    hearth.plugin.Plugin.apply(writes) ?? []
+}
+
+test "a unit appears as a heater-cooler and a fan" {
+    let c = cloud("heat")
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        let all = refreshed()
+        assert all.len() == 2
+        assert all[0].name == "Office" && all[0].model == "MSZ-FX12NL" && all[1].name == "Office Fan"
+        assert shown(all, "SER1", .Active) == 1.0
+        assert shown(all, "SER1", .CurrentHeaterCoolerState) == 2.0
+        assert shown(all, "SER1", .TargetHeaterCoolerState) == 1.0
+        assert shown(all, "SER1", .CurrentTemperature) == 21.5
+        assert shown(all, "SER1", .HeatingThreshold) == 20.0
+        assert shown(all, "SER1:fan", .Active) == 0.0
+    }
+    std.sync.Shared.release_mutex(move c)
+}
+
+test "the password is escaped" {
+    let c = cloud("heat")
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        let _ = refreshed()
+        let first = std.sync.Shared.with_mutex(c) { mut x => x.calls[0].clone() }
+        assert first == "POST /login {\"username\":\"me@example.com\",\"password\":\"a\\\"b\",\"appVersion\":\"3.2.4\"}"
+    }
+    std.sync.Shared.release_mutex(move c)
+}
+
+test "turning on sends the mode and temperature together" {
+    let c = cloud("off")
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        let _ = refreshed()
+        let all = applied([write("SER1", .Active, 1.0), write("SER1", .TargetHeaterCoolerState, 1.0), write("SER1", .HeatingThreshold, 21.3)])
+        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"operationMode\":\"heat\",\"spHeat\":21.5}}"
+        assert shown(all, "SER1", .Active) == 1.0
+        assert shown(all, "SER1", .HeatingThreshold) == 21.5
+    }
+    std.sync.Shared.release_mutex(move c)
+}
+
+test "turning on alone resumes the last mode, with its temperature rounded" {
+    let c = cloud("off")
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        let _ = refreshed()
+        let _ = applied([write("SER1", .Active, 1.0)])
+        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"operationMode\":\"cool\",\"spCool\":24.5}}"
+    }
+    std.sync.Shared.release_mutex(move c)
+}
+
+test "turning off sends nothing else" {
+    let c = cloud("autoHeat")
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        let _ = refreshed()
+        let all = applied([write("SER1", .Active, 0.0), write("SER1", .HeatingThreshold, 22.0)])
+        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"operationMode\":\"off\"}}"
+        assert shown(all, "SER1", .Active) == 0.0
+        assert shown(all, "SER1", .TargetHeaterCoolerState) == 0.0
+    }
+    std.sync.Shared.release_mutex(move c)
+}
+
+test "a unit that is off gets no fan or temperature commands" {
+    let c = cloud("off")
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        let _ = refreshed()
+        let all = applied([write("SER1:fan", .RotationSpeed, 80.0), write("SER1", .CoolingThreshold, 18.0)])
+        assert !std.text.contains(last_call(c), "send-command")
+        assert shown(all, "SER1:fan", .Active) == 0.0
+        assert shown(all, "SER1", .CoolingThreshold) == 24.3
+    }
+    std.sync.Shared.release_mutex(move c)
+}
+
+test "fan speed, automatic fan and swing" {
+    let c = cloud("cool")
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        let _ = refreshed()
+        let all = applied([write("SER1:fan", .Active, 1.0), write("SER1:fan", .RotationSpeed, 80.0), write("SER1", .SwingMode, 1.0)])
+        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"fanSpeed\":\"powerful\",\"airDirection\":\"swing\"}}"
+        assert shown(all, "SER1:fan", .Active) == 1.0 && shown(all, "SER1:fan", .RotationSpeed) == 80.0
+        let _ = applied([write("SER1:fan", .Active, 0.0)])
+        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"fanSpeed\":\"auto\"}}"
+        let _ = applied([write("SER1:fan", .Active, 1.0)])
+        assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"fanSpeed\":\"powerful\"}}"
+    }
+    std.sync.Shared.release_mutex(move c)
+}
+
+test "a refused token is renewed without logging in again" {
+    let c = cloud("cool")
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        let _ = refreshed()
+        std.sync.Shared.with_mutex(c) { mut x =>
+            x.expired = true
+            x.calls = []
+        }
+        let _ = refreshed()
+        let logins = std.sync.Shared.with_mutex(c) { mut x => x.calls.any { s => std.text.starts_with(s, "POST /login") } }
+        let renewals = std.sync.Shared.with_mutex(c) { mut x => x.calls.any { s => std.text.starts_with(s, "POST /refresh") } }
+        assert !logins && renewals
+    }
+    std.sync.Shared.release_mutex(move c)
+}
+
+test "a refused login is not repeated at once" {
+    let c = cloud("cool")
+    std.sync.Shared.with_mutex(c) { mut x => x.refuse_login = true }
+    provide { std.sys.Clock.Fixed, FakeCloud(c.share()), Comfort(settings()) } {
+        for _ in 0..5 {
+            let r: Option<Vec<hearth.plugin.Accessory>> = try { hearth.plugin.Plugin.refresh()? }
+            assert r is .None
+        }
+        assert std.sync.Shared.with_mutex(c) { mut x => x.calls.len() } == 1
+    }
+    std.sync.Shared.release_mutex(move c)
+}

@@ -1,0 +1,22 @@
+/// Every plugin Hearth knows. To add one, write its layer under `src/plugins/` and name it here.
+namespace hearth.plugins
+
+pub fn exists(plugin: str) -> bool { plugin == "comfort" }
+
+/// Runs `plugin` on the calling thread until `commands` closes.
+pub fn run(index: u64, plugin: str, settings: str, ca_file: str, commands: std.sync.Channel<hearth.host.Command>,
+           reports: std.sync.Channel<hearth.host.Report>, waker: std.sys.Waker)
+    needs { hearth.native.Sys, std.sys.Clock, std.sys.Stdio }
+{
+    provide { hearth.http.Http.Live(ca_file.clone()) } {
+        if plugin == "comfort" {
+            let s = std.json.decode<hearth.plugins.comfort.Settings>(settings) catch {
+                e => {
+                    std.sys.Stdio.eprintln("comfort: its settings need a username and a password")
+                    return
+                },
+            }
+            provide { hearth.plugins.comfort.Comfort(s.clone()) } { hearth.host.run(index, plugin, commands, reports, waker) }
+        }
+    }
+}

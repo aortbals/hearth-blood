@@ -1,0 +1,440 @@
+/// Mitsubishi mini splits with a built-in or add-on Wi-Fi adapter, through the cloud service
+/// behind the Mitsubishi Comfort app. Mitsubishi publishes no documentation; what is known comes
+/// from the homebridge-mitsubishi-heatpump and ha-comfort projects.
+///
+/// Each unit is a heater-cooler plus a separate fan. On that fan, "off" means the unit picks its
+/// own speed. It is separate because Apple Home puts every setting of a combined accessory into
+/// scenes without showing them.
+namespace hearth.plugins.comfort
+
+const APP_VERSION: str = "3.2.4"
+const SECOND: u64 = 1_000_000_000
+/// Access tokens last 20 minutes; renew them after 15.
+const TOKEN_LIFE: u64 = 900 * SECOND
+const LOGIN_GAP: u64 = 10 * SECOND
+/// Mitsubishi answers "wrong password" to a good one for up to half an hour after several logins,
+/// so wait well past that before trying again.
+const REFUSED_GAP: u64 = 1800 * SECOND
+/// How often to look for new units and re-read what each can do.
+const SURVEY_GAP: u64 = 3600 * SECOND
+
+@derive(std.Json)
+pub struct Settings {
+    pub username: str
+    pub password: str
+    pub url: str = "https://app-prod.kumocloud.com/v3"
+}
+
+priv struct Unit {
+    serial: str
+    name: str
+    model: str
+    connected: bool
+    room: f64
+    heat_to: f64
+    cool_to: f64
+    /// As the cloud reports it: `off`, `heat`, `cool`, `dry`, `vent`, `autoHeat` or `autoCool`.
+    mode: str
+    /// The last mode that was not `off`, as it would be sent.
+    resume: str
+    standby: bool
+    fan: str
+    /// The speed to return to when the fan is taken off automatic.
+    manual_fan: str
+    vane: str
+    abilities: Abilities
+}
+
+@derive(Copy)
+priv struct Abilities {
+    heats: bool = true
+    swings: bool = false
+    heat_min: f64 = 16.0
+    heat_max: f64 = 31.0
+    cool_min: f64 = 16.0
+    cool_max: f64 = 31.0
+}
+
+priv struct State {
+    access: str
+    refresh: str
+    renew_at: u64
+    login_at: u64
+    survey_at: u64
+    sites: Vec<str>
+    units: Vec<Unit>
+}
+
+pub layer Comfort(move settings: Settings): hearth.plugin.Plugin needs { hearth.http.Http, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(new_state())
+
+    fn refresh() -> Vec<hearth.plugin.Accessory> fails { hearth.plugin.Unavailable } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            poll(mut s, settings)?
+            accessories(s.units)
+        }
+    }
+
+    fn apply(writes: Vec<hearth.plugin.Write>) -> Vec<hearth.plugin.Accessory> fails { hearth.plugin.Unavailable } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for i in 0..s.units.len() {
+                let wanted = plan(s.units[i], writes)
+                if wanted.is_empty() { continue }
+                let body = "{\"deviceSerial\":${std.json.encode(s.units[i].serial)},\"commands\":${wanted.json()}}"
+                let _ = call(mut s, settings, "POST", "/devices/send-command", body)?
+                wanted.show(mut s.units[i])
+            }
+            accessories(s.units)
+        }
+    }
+}
+
+priv fn new_state() -> State {
+    State { access: "", refresh: "", renew_at: 0, login_at: 0, survey_at: 0, sites: [], units: [] }
+}
+
+// ---- Talking to the cloud --------------------------------------------------------------------
+
+priv fn unavailable(move why: str) -> hearth.plugin.Unavailable { hearth.plugin.Unavailable { why: move why } }
+
+priv fn request(settings: Settings, method: str, path: str, token: str, body: str) -> hearth.http.Response
+    needs { hearth.http.Http } fails { hearth.plugin.Unavailable }
+{
+    let headers: Vec<hearth.http.Header> = [hearth.http.Header { name: "X-App-Version", value: APP_VERSION }]
+    if token.len() > 0 { headers.push(hearth.http.Header { name: "Authorization", value: "Bearer $token" }) }
+    let r = hearth.http.Request { method: method.clone(), url: "${settings.url}$path", headers: move headers, body: body.clone() }
+    hearth.http.Http.send(r) catch { hearth.http.HttpError { why } => fail unavailable(why.clone()) }
+}
+
+/// Makes sure there is a usable access token, renewing it or logging in as needed.
+priv fn authorize(mut s: State, settings: Settings) needs { hearth.http.Http, std.sys.Clock } fails { hearth.plugin.Unavailable } {
+    let now = std.sys.Clock.now()
+    if s.access.len() > 0 && now < s.renew_at { return }
+    if s.refresh.len() > 0 {
+        let r = request(settings, "POST", "/refresh", "", "{\"refresh\":${std.json.encode(s.refresh)}}")?
+        if r.status / 100 == 2 {
+            let json = parse(r.body)?
+            keep_tokens(mut s, json, now)?
+            return
+        }
+        // Only a refusal means the token is spent. Anything else is the cloud having trouble.
+        if r.status != 400 && r.status != 401 && r.status != 403 { fail unavailable("renewing the session failed (HTTP ${r.status})") }
+        s.refresh = ""
+        s.access = ""
+    }
+    if now < s.login_at { fail unavailable("waiting ${(s.login_at - now) / SECOND + 1} s before logging in again") }
+    s.login_at = now + LOGIN_GAP
+    let body = "{\"username\":${std.json.encode(settings.username)},\"password\":${std.json.encode(settings.password)},\"appVersion\":\"$APP_VERSION\"}"
+    let r = request(settings, "POST", "/login", "", body)?
+    if r.status == 400 || r.status == 401 || r.status == 403 || r.status == 429 {
+        s.login_at = now + REFUSED_GAP
+        fail unavailable("Mitsubishi refused the login (HTTP ${r.status}). It also does this to a correct password after several logins in a row. Trying again in 30 min")
+    }
+    if r.status / 100 != 2 { fail unavailable("login failed (HTTP ${r.status})") }
+    let json = parse(r.body)?
+    let .Some(token) = json.get_view("token") else { fail unavailable("the login answer had no token") }
+    keep_tokens(mut s, token, now)?
+}
+
+priv fn keep_tokens(mut s: State, json: std.json.Value, now: u64) fails { hearth.plugin.Unavailable } {
+    let access = text(json, "access")
+    let refresh = text(json, "refresh")
+    if access.len() == 0 || refresh.len() == 0 { fail unavailable("the login answer had no token") }
+    s.access = move access
+    s.refresh = move refresh
+    s.renew_at = now + TOKEN_LIFE
+}
+
+/// One authorized call. A token refused early is renewed and the call made once more.
+priv fn call(mut s: State, settings: Settings, method: str, path: str, body: str) -> std.json.Value
+    needs { hearth.http.Http, std.sys.Clock } fails { hearth.plugin.Unavailable }
+{
+    authorize(mut s, settings)?
+    let r = request(settings, method, path, s.access, body)?
+    if r.status == 401 {
+        s.access = ""
+        authorize(mut s, settings)?
+        r = request(settings, method, path, s.access, body)?
+    }
+    if r.status / 100 != 2 {
+        let end = std.num.min(r.body.len(), 200)
+        fail unavailable("$method $path answered HTTP ${r.status}: ${std.text.from_utf8_lossy(std.bytes.of_str(r.body).view_of()[0..end])}")
+    }
+    if r.body.len() == 0 { return std.json.Value.Null }
+    parse(r.body)?
+}
+
+priv fn parse(body: str) -> std.json.Value fails { hearth.plugin.Unavailable } {
+    std.json.decode_value_bytes(std.bytes.of_str(body), 32) catch { _ => fail unavailable("the answer was not JSON") }
+}
+
+// The service is undocumented and changes, so a missing or odd field is a default, not an error.
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    if x.as_str() is .Some(s) { return s }
+    if x.as_u64() is .Some(n) { return "$n" }
+    ""
+}
+
+priv fn number(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_f64()
+}
+
+priv fn flag(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.as_f64() is .Some(n) { return .Some(n != 0.0) }
+    x.as_bool()
+}
+
+priv fn poll(mut s: State, settings: Settings) needs { hearth.http.Http, std.sys.Clock } fails { hearth.plugin.Unavailable } {
+    let now = std.sys.Clock.now()
+    let survey = now >= s.survey_at
+    if survey {
+        let sites = call(mut s, settings, "GET", "/sites", "")?
+        let ids: Vec<str> = []
+        let i: u64 = 0
+        while sites.at_view(i) is .Some(site) {
+            let id = text(site, "id")
+            if id.len() > 0 { ids.push(id) }
+            i += 1
+        }
+        if ids.len() == 0 { fail unavailable("the account has no sites") }
+        s.sites = move ids
+    }
+    let units: Vec<Unit> = []
+    for n in 0..s.sites.len() {
+        let zones = call(mut s, settings, "GET", "/sites/${s.sites[n]}/zones", "")?
+        let i: u64 = 0
+        while zones.at_view(i) is .Some(zone) {
+            i += 1
+            let .Some(adapter) = zone.get_view("adapter") else { continue }
+            let serial = text(adapter, "deviceSerial")
+            if serial.len() == 0 { continue }
+            let old = s.units.find_index { u => u.serial == serial }
+            let u = if old is .Some(k) { s.units[k].clone() } else { new_unit(serial) }
+            let name = text(zone, "name")
+            if name.len() > 0 { u.name = move name }
+            if survey || old is .None {
+                let profile = call(mut s, settings, "GET", "/devices/$serial/profile", "")?
+                u.abilities = if profile.at_view(0) is .Some(first) { abilities(first) } else { abilities(profile) }
+            }
+            observe(mut u, adapter)
+            // Zones leave out the fan and vane.
+            if u.connected { observe(mut u, call(mut s, settings, "GET", "/devices/$serial", "")?) }
+            units.push(move u)
+        }
+    }
+    if units.len() == 0 { fail unavailable("the account has no units") }
+    // A unit missing from the answer keeps its place in HomeKit, out of reach, until a restart.
+    for u in s.units {
+        if units.any({ x => x.serial == u.serial }) { continue }
+        let gone = u.clone()
+        gone.connected = false
+        units.push(move gone)
+    }
+    s.units = move units
+    if survey { s.survey_at = now + SURVEY_GAP }
+}
+
+priv fn new_unit(serial: str) -> Unit {
+    Unit {
+        serial: serial.clone(), name: "Mini Split", model: "Mini Split", connected: true, room: 20.0, heat_to: 20.0, cool_to: 24.0
+        mode: "off", resume: "auto", standby: false, fan: "auto", manual_fan: "quiet", vane: "auto", abilities: Abilities {}
+    }
+}
+
+priv fn abilities(p: std.json.Value) -> Abilities {
+    let a = Abilities { heats: flag(p, "hasModeHeat") ?? true, swings: flag(p, "hasVaneSwing") ?? false }
+    if p.get_view("minimumSetPoints") is .Some(low) {
+        a.heat_min = std.f64.min(number(low, "heat") ?? 16.0, number(low, "auto") ?? 16.0)
+        a.cool_min = std.f64.min(number(low, "cool") ?? 16.0, number(low, "auto") ?? 16.0)
+    }
+    if p.get_view("maximumSetPoints") is .Some(high) {
+        a.heat_max = std.f64.max(number(high, "heat") ?? 31.0, number(high, "auto") ?? 31.0)
+        a.cool_max = std.f64.max(number(high, "cool") ?? 31.0, number(high, "auto") ?? 31.0)
+    }
+    a
+}
+
+/// Takes in whatever of a unit's state `v` has.
+priv fn observe(mut u: Unit, v: std.json.Value) {
+    if flag(v, "connected") is .Some(on) { u.connected = on }
+    if number(v, "roomTemp") is .Some(x) { u.room = x }
+    if number(v, "spHeat") is .Some(x) { u.heat_to = x }
+    if number(v, "spCool") is .Some(x) { u.cool_to = x }
+    let mode = text(v, "operationMode")
+    if mode.len() > 0 { u.mode = move mode }
+    if flag(v, "power") is .Some(on) && !on { u.mode = "off" }
+    let before = text(v, "previousOperationMode")
+    if u.mode != "off" { u.resume = sendable(u.mode) } else if before.len() > 0 && before != "off" { u.resume = sendable(before) }
+    let fan = text(v, "fanSpeed")
+    if fan.len() > 0 { u.fan = move fan }
+    if percent(u.fan) > 0.0 { u.manual_fan = u.fan.clone() }
+    let vane = text(v, "airDirection")
+    if vane.len() > 0 { u.vane = move vane }
+    if v.get_view("displayConfig") is .Some(d) { u.standby = flag(d, "standby") ?? false }
+    let model = text(v, "modelNumber")
+    if model.len() > 0 { u.model = move model }
+}
+
+/// Automatic is reported by what it is doing but asked for by name.
+priv fn sendable(mode: str) -> str { if mode == "autoHeat" || mode == "autoCool" { "auto" } else { mode.clone() } }
+
+// ---- Fan speeds ------------------------------------------------------------------------------
+
+/// A named speed as a slider position, or 0 for automatic and names not known.
+priv fn percent(fan: str) -> f64 {
+    if fan == "superQuiet" { 20.0 } else if fan == "quiet" { 40.0 } else if fan == "low" { 60.0 } else if fan == "powerful" { 80.0 } else if fan == "superPowerful" { 100.0 } else { 0.0 }
+}
+
+priv fn speed(x: f64) -> str {
+    if x <= 0.0 { "auto" } else if x <= 30.0 { "superQuiet" } else if x <= 50.0 { "quiet" } else if x <= 70.0 { "low" } else if x <= 90.0 { "powerful" } else { "superPowerful" }
+}
+
+// ---- To HomeKit ------------------------------------------------------------------------------
+
+const MAIN: u64 = 1
+
+priv fn accessories(units: Vec<Unit>) -> Vec<hearth.plugin.Accessory> {
+    let out: Vec<hearth.plugin.Accessory> = []
+    for u in units {
+        out.push(climate(u))
+        out.push(fan(u))
+    }
+    out
+}
+
+priv fn accessory(u: Unit, suffix: str, move name: str, move service: hearth.plugin.Service) -> hearth.plugin.Accessory {
+    hearth.plugin.Accessory {
+        id: "${u.serial}$suffix", name: move name, manufacturer: "Mitsubishi Electric", model: u.model.clone()
+        serial: "${u.serial}$suffix", reachable: u.connected, services: [move service]
+    }
+}
+
+priv fn climate(u: Unit) -> hearth.plugin.Accessory {
+    let a = u.abilities
+    let on = u.mode != "off"
+    // 0 off, 1 idle, 2 heating, 3 cooling.
+    let doing: i64 = if !on { 0 } else if u.standby || u.mode == "vent" || u.mode == "auto" { 1 } else if u.mode == "heat" || u.mode == "autoHeat" { 2 } else { 3 }
+    // 0 automatic, 1 heat, 2 cool. While off, what turning on would resume.
+    let target: i64 = if !a.heats || u.resume == "cool" || u.resume == "dry" { 2 } else if u.resume == "heat" { 1 } else { 0 }
+    let choices: Vec<i64> = if a.heats { [0, 1, 2] } else { [2] }
+    let c: Vec<hearth.plugin.Characteristic> = [
+        hearth.plugin.Characteristic.int(.Active, if on { 1 } else { 0 }),
+        hearth.plugin.Characteristic.int(.CurrentHeaterCoolerState, doing),
+        hearth.plugin.Characteristic.int(.TargetHeaterCoolerState, target).only(choices),
+        hearth.plugin.Characteristic.float(.CurrentTemperature, u.room).within(-40.0, 100.0, 0.1),
+        hearth.plugin.Characteristic.float(.CoolingThreshold, u.cool_to).within(a.cool_min, a.cool_max, 0.5),
+    ]
+    if a.heats { c.push(hearth.plugin.Characteristic.float(.HeatingThreshold, u.heat_to).within(a.heat_min, a.heat_max, 0.5)) }
+    if a.swings { c.push(hearth.plugin.Characteristic.int(.SwingMode, if u.vane == "swing" { 1 } else { 0 })) }
+    accessory(u, "", u.name.clone(), hearth.plugin.Service { slot: MAIN, kind: .HeaterCooler, characteristics: move c })
+}
+
+priv fn fan(u: Unit) -> hearth.plugin.Accessory {
+    let fixed = u.mode != "off" && percent(u.fan) > 0.0
+    let shown = if percent(u.fan) > 0.0 { percent(u.fan) } else { percent(u.manual_fan) }
+    let c: Vec<hearth.plugin.Characteristic> = [
+        hearth.plugin.Characteristic.int(.Active, if fixed { 1 } else { 0 }),
+        hearth.plugin.Characteristic.float(.RotationSpeed, shown).within(0.0, 100.0, 20.0),
+    ]
+    accessory(u, ":fan", "${u.name} Fan", hearth.plugin.Service { slot: MAIN, kind: .Fan, characteristics: move c })
+}
+
+// ---- From HomeKit ----------------------------------------------------------------------------
+
+/// One command for one unit. The adapter accepts values it does not understand and ignores them,
+/// so only known ones are ever put here.
+priv struct Wanted {
+    mode: Option<str>
+    heat_to: Option<f64>
+    cool_to: Option<f64>
+    fan: Option<str>
+    vane: Option<str>
+}
+
+priv fn half(x: f64, low: f64, high: f64) -> f64 { std.f64.min(std.f64.max(std.f64.floor(x * 2.0 + 0.5) / 2.0, low), high) }
+
+/// Turns HomeKit's writes to a unit and its fan into the one command that carries them out.
+priv fn plan(u: Unit, writes: Vec<hearth.plugin.Write>) -> Wanted {
+    let on = u.mode != "off"
+    let w = Wanted { mode: .None, heat_to: .None, cool_to: .None, fan: .None, vane: .None }
+    let power = on
+    let mode = u.resume.clone()
+    let fan_id = "${u.serial}:fan"
+    let fan_on: Option<bool> = .None
+    let fan_speed: Option<f64> = .None
+    for x in writes {
+        let n = x.value.number()
+        if x.accessory == u.serial {
+            match x.kind {
+                .Active => power = n != 0.0,
+                .TargetHeaterCoolerState => mode = if n == 1.0 { "heat" } else if n == 2.0 { "cool" } else { "auto" },
+                .HeatingThreshold => w.heat_to = .Some(half(n, u.abilities.heat_min, u.abilities.heat_max)),
+                .CoolingThreshold => w.cool_to = .Some(half(n, u.abilities.cool_min, u.abilities.cool_max)),
+                .SwingMode => w.vane = .Some(if n != 0.0 { "swing" } else { "auto" }),
+                _ => {},
+            }
+        } else if x.accessory == fan_id {
+            match x.kind {
+                .Active => fan_on = .Some(n != 0.0),
+                .RotationSpeed => fan_speed = .Some(n),
+                _ => {},
+            }
+        }
+    }
+    if !power {
+        // A unit that is off refuses everything but a mode, so turning off sends nothing else and
+        // changes to a unit that stays off are dropped.
+        let off = Wanted { mode: .None, heat_to: .None, cool_to: .None, fan: .None, vane: .None }
+        if on { off.mode = .Some("off") }
+        return off
+    }
+    if !on || mode != u.resume { w.mode = .Some(mode.clone()) }
+    if !on {
+        // The cloud can hold stale temperatures for a unit that was off.
+        if w.heat_to is .None && mode != "cool" && u.abilities.heats { w.heat_to = .Some(half(u.heat_to, u.abilities.heat_min, u.abilities.heat_max)) }
+        if w.cool_to is .None && mode != "heat" { w.cool_to = .Some(half(u.cool_to, u.abilities.cool_min, u.abilities.cool_max)) }
+    }
+    if fan_on is .Some(fixed) && !fixed {
+        w.fan = .Some("auto")
+    } else if fan_speed is .Some(x) {
+        w.fan = .Some(speed(x))
+    } else if fan_on is .Some(_) {
+        w.fan = .Some(u.manual_fan.clone())
+    }
+    w
+}
+
+priv fn Wanted.is_empty(w: Wanted) -> bool {
+    w.mode is .None && w.heat_to is .None && w.cool_to is .None && w.fan is .None && w.vane is .None
+}
+
+priv fn Wanted.json(w: Wanted) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    if w.mode is .Some(x) { out.field_str("operationMode", x) }
+    if w.heat_to is .Some(x) { out.field_f64("spHeat", x) }
+    if w.cool_to is .Some(x) { out.field_f64("spCool", x) }
+    if w.fan is .Some(x) { out.field_str("fanSpeed", x) }
+    if w.vane is .Some(x) { out.field_str("airDirection", x) }
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+/// Shows the command as done, since the cloud takes some seconds to agree.
+priv fn Wanted.show(w: Wanted, mut u: Unit) {
+    if w.mode is .Some(x) {
+        u.mode = x.clone()
+        if x != "off" { u.resume = x.clone() }
+    }
+    if w.heat_to is .Some(x) { u.heat_to = x }
+    if w.cool_to is .Some(x) { u.cool_to = x }
+    if w.fan is .Some(x) {
+        u.fan = x.clone()
+        if percent(x) > 0.0 { u.manual_fan = x.clone() }
+    }
+    if w.vane is .Some(x) { u.vane = x.clone() }
+}

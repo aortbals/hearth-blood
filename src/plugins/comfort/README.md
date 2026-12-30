@@ -42,6 +42,7 @@ sudo hearth set "Office Fan" speed=auto
 - It needs the internet. Mitsubishi's adapters no longer allow local control, so everything goes through their cloud. If that's down, you'll see "No Response" within a minute of opening the Home app.
 - Hearth only contacts Mitsubishi when you open the Home app or the dashboard, run `hearth status`, or change something. Changes from the remote or the Comfort app show up then.
 - For the same reason, Home automations that start when the room reaches a temperature won't work reliably. Automations that run at a set time are fine.
+- Mitsubishi has its own chart for turning Celsius into Fahrenheit, so 70°F in the Comfort app is really 70.7°F. Hearth follows it, so both apps show the same temperature.
 - You can't pick dry or fan-only mode from Apple Home. If the unit is already in one, it shows as cooling or idle.
 - Changing the temperature or fan while the unit is off does nothing. Turn it on first, or in the same command.
 

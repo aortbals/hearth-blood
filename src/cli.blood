@@ -175,7 +175,8 @@ priv fn tenth(x: f64) -> str {
     "${if n < 0 { "-" } else { "" }}${size / 10}${if size % 10 == 0 { "" } else { ".${size % 10}" }}"
 }
 
-/// Reads `on`, `21.5`, `70F` or `55%`. Fahrenheit lands on the nearest half degree Celsius.
+/// Reads `on`, `21.5`, `70F` or `55%`. Fahrenheit lands on the nearest tenth of a degree Celsius, close enough
+/// for a plugin to tell which degree was meant.
 priv fn number(text: str) -> Option<f64> {
     let low = std.text.ascii_lower_str(text)
     if low == "on" || low == "true" || low == "yes" { return .Some(1.0) }
@@ -184,7 +185,7 @@ priv fn number(text: str) -> Option<f64> {
     let bare = if warm || std.text.ends_with(low, "c") || std.text.ends_with(low, "%") { low[0..low.len() - 1].clone() } else { move low }
     let x: Option<f64> = try { std.num.parse_f64(bare)? }
     let .Some(n) = x else { return .None }
-    .Some(if warm { ((n - 32.0) / 1.8 * 2.0).round() / 2.0 } else { n })
+    .Some(if warm { ((n - 32.0) / 1.8 * 10.0).round() / 10.0 } else { n })
 }
 
 /// A changed value, in words.
@@ -559,8 +560,8 @@ priv fn show_status(c: Call, v: std.json.Value) needs { std.sys.Net, std.sys.Std
 }
 
 test "values are read the way people write them" {
-    assert number("70F") == .Some(21.0)
-    assert number("72f") == .Some(22.0)
+    assert number("70F") == .Some(21.1)
+    assert number("72f") == .Some(22.2)
     assert number("21.5") == .Some(21.5)
     assert number("on") == .Some(1.0)
     assert number("55%") == .Some(55.0)

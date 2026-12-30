@@ -154,7 +154,9 @@ step('Bonjour says it is paired')
 await assert.rejects(client().pairSetup(code))
 step('refuses a second pairing')
 
-const home = (await phone.getAccessories()).accessories
+// A new bridge opens before its plugins have answered, so the units may take a moment.
+let home
+await until(async () => (home = (await phone.getAccessories()).accessories).length > 1, 'the units appear')
 assert.equal(home.length, 3)
 assert.ok(home.every((a) => a.services.some((s) => s.type.replace(/^0+/, '').startsWith('3E'))))
 const find = (aid, type) => home.find((a) => a.aid === aid).services.flatMap((s) => s.characteristics).find((c) => c.type.replace(/^0+/, '').split('-')[0] === type)
@@ -171,10 +173,10 @@ const other = client(pairing)
 const events = []
 other.on('event', (e) => events.push(...e.characteristics))
 await other.subscribeCharacteristics([ACTIVE, HEAT, ROOM, NOW])
-await phone.setCharacteristics({ [ACTIVE]: 1, [TARGET]: 1, [HEAT]: 22.5 })
-assert.deepEqual(await read(ACTIVE, HEAT), { [ACTIVE]: 1, [HEAT]: 22.5 })
+await phone.setCharacteristics({ [ACTIVE]: 1, [TARGET]: 1, [HEAT]: 23.5 })
+assert.deepEqual(await read(ACTIVE, HEAT), { [ACTIVE]: 1, [HEAT]: 23.5 })
 await until(() => commands.length === 1, 'the cloud gets the command')
-assert.deepEqual(commands[0], { deviceSerial: 'SER1', commands: { operationMode: 'heat', spHeat: 22.5 } })
+assert.deepEqual(commands[0], { deviceSerial: 'SER1', commands: { operationMode: 'heat', spHeat: 23.5 } })
 await until(() => events.some((e) => `${e.aid}.${e.iid}` === ACTIVE && e.value === 1), 'the other phone hears')
 await until(() => events.some((e) => `${e.aid}.${e.iid}` === NOW && e.value === 2), 'and that it is heating')
 step('turns the unit on in one command and tells other phones')
@@ -193,13 +195,13 @@ if (process.env.DEMO) {
 
 refuse = true
 await phone.setCharacteristics({ [HEAT]: 25 })
-await until(async () => (await read(HEAT))[HEAT] === 22.5, 'the old temperature returns')
+await until(async () => (await read(HEAT))[HEAT] === 23.5, 'the old temperature returns')
 refuse = false
 step('takes back a change the cloud refused')
 
 const out = await phone.setCharacteristics({ [HEAT]: 90 }).catch((e) => e)
 assert.match(JSON.stringify(out.body ?? out), /-70410/)
-assert.equal((await read(HEAT))[HEAT], 22.5)
+assert.equal((await read(HEAT))[HEAT], 23.5)
 step('refuses a temperature out of range')
 
 await sleep(4000)
@@ -280,8 +282,9 @@ step('lets the dashboard show devices but not control them')
 const sofar = commands.length
 assert.equal((await cli(['set', 'office', 'heat-to=70F'])).name, 'Office')
 await until(() => commands.length > sofar, 'the command line reaches the unit')
-assert.equal(commands.at(-1).commands.spHeat, 21)
-await until(() => events.some((e) => `${e.aid}.${e.iid}` === HEAT && e.value === 21), 'phones hear of it')
+// The Comfort app keeps 70F as 21.5C. HomeKit is told a little less, so it shows 70 too.
+assert.equal(commands.at(-1).commands.spHeat, 21.5)
+await until(() => events.some((e) => `${e.aid}.${e.iid}` === HEAT && e.value === 21.3), 'phones hear of it')
 assert.equal((await cli(['status'])).plugins[0].name, 'comfort')
 assert.equal((await cli(['pair'])).code, code)
 assert.match((await cli(['pair'])).link, /^X-HM:\/\/[0-9A-Z]{13}$/)
@@ -293,7 +296,7 @@ for (const [args, why] of [[['set', 'Office', 'heat-to=99'], /did not accept/], 
 }
 assert.equal((await api('GET', 'settings')).json.name, 'Hearth Test')
 const recent = (await cli(['activity'])).activity
-assert.deepEqual(recent.filter((n) => n.type === '12').slice(-2).map((n) => [n.device, n.by, n.value]), [['Office', 'Apple Home', 22], ['Office', 'Command line', 21]])
+assert.deepEqual(recent.filter((n) => n.type === '12').slice(-2).map((n) => [n.device, n.by, n.value]), [['Office', 'Apple Home', 22], ['Office', 'Command line', 21.1]])
 assert.deepEqual((await api('GET', 'activity')).json.activity.length, recent.length)
 assert.ok(recent.some((n) => n.by === 'Apple Home' && n.type === 'B0'))
 const use = await cli(['status'])

@@ -104,7 +104,7 @@ test "turning on sends the mode and temperature together" {
         let all = applied([write("SER1", .Active, 1.0), write("SER1", .TargetHeaterCoolerState, 1.0), write("SER1", .HeatingThreshold, 21.3)])
         assert last_call(c) == "POST /devices/send-command {\"deviceSerial\":\"SER1\",\"commands\":{\"operationMode\":\"heat\",\"spHeat\":21.5}}"
         assert shown(all, "SER1", .Active) == 1.0
-        assert shown(all, "SER1", .HeatingThreshold) == 21.5
+        assert shown(all, "SER1", .HeatingThreshold) == 21.3
     }
     std.sync.Shared.release_mutex(move c)
 }
